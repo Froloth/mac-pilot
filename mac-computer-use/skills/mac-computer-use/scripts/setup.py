@@ -231,6 +231,9 @@ def build_app() -> bool:
     if signed.returncode != 0:
         print(signed.stderr.strip(), file=sys.stderr)
         return False
+    # Quit the old daemon only now: during the build, another agent's call would start the old app again.
+    if SERVER.exists():
+        quit_daemon()
     shutil.rmtree(BUNDLE, ignore_errors=True)
     os.rename(temporary, BUNDLE)
     shutil.copy2(SERVER, LOCAL)
@@ -422,8 +425,6 @@ def main() -> int:
 
     if not shutil.which("swiftc"):
         fail("swiftc was not found. Install the Xcode command line tools: xcode-select --install")
-    if SERVER.exists():
-        quit_daemon()
     if not build_app():
         fail("mac-cu-src did not build (see the messages above).")
     if build([HERE / "focus-overlay.swift"], HERE / "focus-overlay"):

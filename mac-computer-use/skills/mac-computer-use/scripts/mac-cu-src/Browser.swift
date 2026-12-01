@@ -356,11 +356,13 @@ final class AppleEventsBrowser: BrowserEngine {
         let title = safari ? "name" : "title"
         let raw = try script("""
             set out to ""
+            -- Inside a browser's tell block, the word tab names its tab class, not the character.
+            set sep to character id 9
             repeat with w from 1 to count of windows
               try
                 set a to \(active)
                 repeat with t from 1 to count of tabs of window w
-                  set out to out & (w as text) & "." & (t as text) & tab & ((t = a) as text) & tab & (\(title) of tab t of window w) & tab & (URL of tab t of window w) & linefeed
+                  set out to out & (w as text) & "." & (t as text) & sep & ((t = a) as text) & sep & (\(title) of tab t of window w) & sep & (URL of tab t of window w) & linefeed
                 end repeat
               end try
             end repeat

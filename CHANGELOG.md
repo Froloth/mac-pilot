@@ -4,6 +4,8 @@
 
 - `browser` 도구가 사용자의 Google Chrome을 다시 조작한다. mac-cu.app의 `Info.plist`에 `NSAppleEventsUsageDescription`을 추가해 `apple_events` 엔진의 첫 호출에서 macOS 자동화 동의 창이 열린다. 이전에는 이 키가 없어 macOS가 동의 창 없이 Apple Events를 거부했다.
 - 앱 이름으로 찾을 때 같은 이름의 보조 프로세스(Chrome의 `com.google.Chrome.framework.AlertNotificationService` 등)보다 Dock에 표시되는 일반 앱을 고른다. 번들 ID를 정확히 주면 그 앱을 고른다. `extension` 엔진과 `apple_events` 기본값은 `com.google.Chrome`으로 Chrome을 찾는다.
+- `apple_events` 엔진의 `tabs` 결과에서 구분자가 `tab`이라는 글자로 나오던 문제를 고쳤다. 브라우저의 `tell` 블록 안에서 `tab`이 탭 문자 대신 브라우저의 탭 클래스로 해석되었다.
+- `setup.py`는 새 앱을 빌드한 뒤, 교체 직전에 기존 데몬을 종료한다. 이전에는 빌드 전에 종료해 빌드 중 다른 에이전트의 호출이 이전 앱을 다시 띄울 수 있었다.
 
 ## 1.7.0 — 2026-11-28
 
