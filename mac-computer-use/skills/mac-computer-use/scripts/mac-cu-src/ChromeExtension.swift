@@ -187,7 +187,7 @@ final class ChromeExtension: CDPEngine {
 
     /// Approval for Google Chrome, and starts it in the background when it does not run.
     init() throws {
-        let chrome = try session(for: "Google Chrome")
+        let chrome = try session(for: "com.google.Chrome")
         appName = chrome.name
         pid = chrome.app.processIdentifier
         // A Chrome that just started needs a moment to start the extension and its host.

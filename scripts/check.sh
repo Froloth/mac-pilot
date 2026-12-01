@@ -36,6 +36,8 @@ python3 -B mac-computer-use/tests/simulator-ax-lcd/run-host.py
 python3 -B mac-computer-use/tests/check-view-capture.py
 python3 -B mac-computer-use/tests/check-view-edit.py
 python3 mac-computer-use/tests/check-simulator-observation.py
+swiftc -parse-as-library "$src/AppMatching.swift" mac-computer-use/tests/app-matching-selfcheck.swift -o "$out/app-matching"
+"$out/app-matching"
 swiftc "$src/DecisionService.swift" mac-computer-use/tests/decision-service-selfcheck.swift -o "$out/decision-service"
 "$out/decision-service"
 swiftc -parse-as-library "$src/DecisionService.swift" "$src/DecisionSettingsWindow.swift" mac-computer-use/tests/native-selfcheck-entry.swift mac-computer-use/tests/decision-settings-selfcheck.swift -o "$out/decision-settings"

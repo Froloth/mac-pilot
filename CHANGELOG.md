@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `browser` 도구가 사용자의 Google Chrome을 다시 조작한다. mac-cu.app의 `Info.plist`에 `NSAppleEventsUsageDescription`을 추가해 `apple_events` 엔진의 첫 호출에서 macOS 자동화 동의 창이 열린다. 이전에는 이 키가 없어 macOS가 동의 창 없이 Apple Events를 거부했다.
+- 앱 이름으로 찾을 때 같은 이름의 보조 프로세스(Chrome의 `com.google.Chrome.framework.AlertNotificationService` 등)보다 Dock에 표시되는 일반 앱을 고른다. 번들 ID를 정확히 주면 그 앱을 고른다. `extension` 엔진과 `apple_events` 기본값은 `com.google.Chrome`으로 Chrome을 찾는다.
+
 ## 1.7.0 — 2026-11-28
 
 mac-computer-use 1.38.0, simulator-pilot 1.10.1.

@@ -69,6 +69,7 @@ INFO_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
   <key>LSUIElement</key><true/>
   <key>NSPrincipalClass</key><string>NSApplication</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSAppleEventsUsageDescription</key><string>mac-cu sends Apple Events to the browser you choose so that the browser tool can read and control its tabs.</string>
 </dict></plist>
 """
 EXTENSION_SOURCE = HERE.parent / "chrome-extension"

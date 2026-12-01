@@ -464,7 +464,7 @@ final class AppleEventsBrowser: BrowserEngine {
 
 func browserEngine(_ name: String?, browser: String?) throws -> BrowserEngine {
     switch name ?? "apple_events" {
-    case "apple_events": return try AppleEventsBrowser(name: browser ?? "Google Chrome")
+    case "apple_events": return try AppleEventsBrowser(name: browser ?? "com.google.Chrome")
     case "devtools": return try DevTools.connect()
     case "extension": return try ChromeExtension()
     default: throw ToolError("engine is \"apple_events\", \"extension\" or \"devtools\".")

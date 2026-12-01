@@ -125,10 +125,13 @@ func resolvedPid(_ app: NSRunningApplication) -> pid_t {
     return app.processIdentifier
 }
 
-func matches(_ app: NSRunningApplication, _ wanted: String) -> Bool {
-    [app.localizedName, app.bundleIdentifier, app.bundleURL?.deletingPathExtension().lastPathComponent, app.executableURL?.lastPathComponent]
-        .contains { $0?.lowercased() == wanted }
+func identity(_ app: NSRunningApplication) -> AppIdentity {
+    AppIdentity(localizedName: app.localizedName, bundleIdentifier: app.bundleIdentifier,
+                bundleName: app.bundleURL?.deletingPathExtension().lastPathComponent,
+                executableName: app.executableURL?.lastPathComponent, regular: app.activationPolicy == .regular)
 }
+
+func matches(_ app: NSRunningApplication, _ wanted: String) -> Bool { identity(app).matches(wanted) }
 
 func applicationURL(_ wanted: String) -> URL? {
     if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: wanted) { return url }
@@ -152,14 +155,15 @@ func session(for name: String) throws -> Session {
     guard !wanted.isEmpty else { throw ToolError("Give the app name, for example \"Calculator\".") }
     // Read on the main thread: from other threads the list keeps missing apps opened after the first read.
     let apps = DispatchQueue.main.sync { NSWorkspace.shared.runningApplications }
-    let candidates = apps.filter { [.regular, .accessory].contains($0.activationPolicy) && matches($0, wanted) }
-    let exact = candidates.filter { $0.bundleIdentifier?.lowercased() == wanted }
-    let matchesByName = exact.isEmpty ? candidates : exact
-    guard matchesByName.count <= 1 else {
-        let ids = matchesByName.compactMap(\.bundleIdentifier).sorted().joined(separator: ", ")
+    let visible = apps.filter { [.regular, .accessory].contains($0.activationPolicy) }
+    var app: NSRunningApplication?
+    switch matchApp(visible.map(identity), wanted: wanted) {
+    case .none: app = nil
+    case .one(let index): app = visible[index]
+    case .ambiguous(let indices):
+        let ids = indices.compactMap { visible[$0].bundleIdentifier }.sorted().joined(separator: ", ")
         throw ToolError("Multiple running apps match \(name). Use the intended bundle ID: \(ids).")
     }
-    var app = matchesByName.first
     let running = app != nil
     if let app {
         try approve(app.localizedName ?? name, bundleID: app.bundleIdentifier)
