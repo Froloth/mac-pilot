@@ -6,10 +6,10 @@ struct GuideBox { let number: Int; let rect: CGRect }
 let maxGuideBoxes = 50
 private let rulerWidth: CGFloat = 18, magenta = CGColor(srgbRed: 1, green: 0x2d / 255, blue: 0x95 / 255, alpha: 1)
 
-func guideBoxes(_ frames: [CGRect?], within area: CGRect) -> [GuideBox] {
+func guideBoxes(_ frames: [CGRect?], within area: CGRect, numbers: [Int]? = nil) -> [GuideBox] {
     frames.enumerated().compactMap { n, r in
         guard let r, r.width > 0, r.height > 0, r.width * r.height <= area.width * area.height * 0.9 else { return nil }
-        return GuideBox(number: n, rect: r)
+        return GuideBox(number: numbers?[n] ?? n, rect: r)
     }
 }
 func pixelRect(_ r: CGRect, window w: CGRect, scale s: CGFloat) -> CGRect {

@@ -22,7 +22,7 @@ final class DesktopFocus {
         self.owner = owner; self.session = session; id = begin ? UUID().uuidString : nil
         previous = frontmostPID().flatMap(NSRunningApplication.init(processIdentifier:))
         previousWindow = previous.flatMap { focusedWindow(AXUIElementCreateApplication($0.processIdentifier)) }
-        let item = (action?["element"] as? Int).flatMap { session.elements.indices.contains($0) ? session.elements[$0] : nil }
+        let item = (action?["element"] as? Int).flatMap { session.elementByID[$0] }
         statusItem = item.flatMap { statusItems(of: session).contains($0) ? $0 : nil }; target = frontWindow(of: session)
         try axCheck(target != nil || statusItem != nil, "Cannot identify the foreground target window.")
     }
@@ -183,7 +183,7 @@ private func desktopCheckSnapshot(_ client: AgentSession, _ session: Session, _ 
         throw ToolError("The target snapshot changed. Call get_app_state and use its current targets.")
     }
     for action in actions where action["element"] != nil {
-        try axCheck((action["element"] as? Int).map { session.elements.indices.contains($0) } == true, "An element number is outside the current snapshot. Call get_app_state before sending input.")
+        try axCheck((action["element"] as? Int).map { session.elementByID[$0] != nil } == true, "An element number is outside the current snapshot. Call get_app_state before sending input.")
     }
     let badGeo = actions.contains(where: usesCoordinates) && (snap.bounds == nil || snap.scale != session.screenshotScale || snap.bounds != snap.window.flatMap(frame))
     try axCheck(!badGeo, "The target window geometry changed. Read its screenshot again before using coordinates.")
@@ -211,8 +211,7 @@ private func desktopPrepareAttempt(_ client: AgentSession, _ session: Session, _
     let window = frontWindow(of: session), controls: [AXUIElement]
     switch kind {
     case "click", "set_value", "select_text", "scroll", "perform":
-        guard let i = action.removeValue(forKey: "element") as? Int, session.elements.indices.contains(i) else { return nil }
-        let c = session.elements[i]
+        guard let i = action.removeValue(forKey: "element") as? Int, let c = session.elementByID[i] else { return nil }
         guard flag(c, kAXEnabledAttribute) != false, statusItems(of: session).contains(c) || window.map({ belongsToWindow(c, $0) }) == true else { return nil }
         controls = [c]
     case "press_key", "type_text":
@@ -264,7 +263,7 @@ func desktopTool(_ name: String, _ args: [String: Any], screenshot: Bool, guides
     let target = try session(for: app)
     if name == "get_app_state" {
         if let chain { try axCheck(chain != "begin", "Observation needs an existing chain ID."); try guardDesktopAct(chain, session: target, owner: client) }
-        let content = try state(of: target, screenshot: screenshot, guides: guides); desktopRecordSnapshot(client, target, observed: true)
+        let content = try state(of: target, screenshot: screenshot, guides: guides, delta: false, commit: true); desktopRecordSnapshot(client, target, observed: true)
         return ["content": content]
     }
     let actions = try axNeed(args.dicts("actions").flatMap { $0.isEmpty ? nil : $0 }, "act requires a nonempty actions array. To release a chain, use end:true.")
@@ -279,7 +278,8 @@ func desktopTool(_ name: String, _ args: [String: Any], screenshot: Bool, guides
     let attempt = mode == "auto" && !requested && chain == nil && !popoverHeld ? desktopPrepareAttempt(client, target, actions) : nil
     desktopAttempts[target.pid] = nil; desktopSnapshots[target.pid] = nil
     var result = try act(actions, session: target, foreground: requested, screenshot: screenshot, guides: guides,
-                         verify: args.dict("verify"), goal: args.str("goal"), chain: chain, inputMode: mode, admission: admission)
+                         verify: args.dict("verify"), goal: args.str("goal"), chain: chain, inputMode: mode, admission: admission,
+                         fullTree: args.str("tree") == "full")
     if result.bool("isError") != true {
         if let attempt, !attempt.session.app.isTerminated, ProcessInfo.processInfo.systemUptime - attempt.issued < 30 {
             desktopAttempts[attempt.session.pid] = attempt

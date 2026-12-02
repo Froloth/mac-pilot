@@ -103,6 +103,11 @@ func simulatorFrontPid(_ device: NSObject) throws -> Int32 {
 func simulatorElements(_ device: NSObject, screen active: ActiveScreen?, maxElements: Int = 600,
                        budget: SimulatorAXBudget = SimulatorAXBudget(),
                        objects: (([SimulatorElement], [NSObject]) throws -> Void)? = nil) throws -> [SimulatorElement] {
+    try simulatorElementRead(device, screen: active, maxElements: maxElements, budget: budget, objects: objects).rows
+}
+private func simulatorElementRead(_ device: NSObject, screen active: ActiveScreen?, maxElements: Int,
+                                  budget: SimulatorAXBudget, objects: (([SimulatorElement], [NSObject]) throws -> Void)? = nil)
+    throws -> (rows: [SimulatorElement], target: SimulatorAXLifetime) {
     try SimulatorAXExecutor.sync {
         let scope = SimulatorAXScope(deviceID: udid(of: device), deviceLifetime: String(describing: ObjectIdentifier(device)),
                                      presentation: String(describing: active), generation: 0, runtime: "legacy-established-read", qualifiedAXPDisplay: nil)
@@ -110,7 +115,7 @@ func simulatorElements(_ device: NSObject, screen active: ActiveScreen?, maxElem
         defer { simulatorAXInvalidate(snap.captureID) }
         let rows = snap.nodes.map(\.row)
         try SimulatorAXInspectionService.shared.withLegacyObjects(snap.captureID, budget: budget) { try objects?(rows, $0) }
-        return rows
+        return (rows, snap.target)
     }
 }
 
@@ -168,14 +173,68 @@ func simulatorMatches(_ els: [SimulatorElement], _ target: String) -> [Simulator
     let m = matchingIndices(els, target, visibleOnly: true).map { els[$0] }; return m.filter(\.inside) + m.filter { !$0.inside }
 }
 func describeSimulator(_ device: NSObject, screen: ActiveScreen?, query: String) throws -> String {
-    let els = try simulatorElements(device, screen: screen), name = device.value(forKey: "name") ?? udid(of: device)
+    try describeSimulator(device, screen: screen, query: query, owner: nil, full: true)
+}
+
+private struct SimulatorDescriptionKey: Hashable { let owner: UUID, deviceID: String }
+private struct SimulatorDescription {
+    let screen: String, target: SimulatorAXLifetime, lines: [String]
+
+    func compact(since previous: SimulatorDescription, full: String) -> String {
+        guard screen == previous.screen, target == previous.target else { return full }
+        let old = previous.lines
+        guard old != lines else { return "No AX change yet (tree:\"full\" for full tree; wait or describe again before repeating input)." }
+        let diff = lines.difference(from: old)
+        let removed = Set(diff.removals.map { if case let .remove(offset, _, _) = $0 { return offset }; return -1 })
+        let added = Set(diff.insertions.map { if case let .insert(offset, _, _) = $0 { return offset }; return -1 })
+        var oldIndex = 0, newIndex = 0, count = 0, changes = ["AX changes (row positions before→after; tree:\"full\" for full tree):"]
+        while oldIndex < old.count || newIndex < lines.count {
+            let oldStart = oldIndex, newStart = newIndex
+            while removed.contains(oldIndex) { oldIndex += 1 }
+            while added.contains(newIndex) { newIndex += 1 }
+            let removals = oldIndex - oldStart, additions = newIndex - newStart
+            let changed = max(removals, additions)
+            if changed == 0 { oldIndex += 1; newIndex += 1; continue }
+            count += changed
+            guard count * 5 <= max(old.count, lines.count) * 2 else { return full }
+            let paired = min(removals, additions)
+            for offset in 0..<paired {
+                let from = oldStart + offset, to = newStart + offset
+                changes.append("~ [\(from + 1)→\(to + 1)] " + lines[to])
+            }
+            for i in (oldStart + paired)..<oldIndex { changes.append("- [\(i + 1)] " + old[i]) }
+            for i in (newStart + paired)..<newIndex { changes.append("+ [\(i + 1)] " + lines[i]) }
+        }
+        let delta = changes.joined(separator: "\n")
+        return delta.utf8.count < full.utf8.count ? delta : full
+    }
+}
+private let simulatorDescriptionLock = NSLock()
+private var simulatorDescriptions: [SimulatorDescriptionKey: SimulatorDescription] = [:]
+private var simulatorDescriptionOrder: [SimulatorDescriptionKey] = []
+
+func describeSimulator(_ device: NSObject, screen: ActiveScreen?, query: String, owner: UUID?, full: Bool) throws -> String {
+    let read = try simulatorElementRead(device, screen: screen, maxElements: 600, budget: SimulatorAXBudget())
+    let els = read.rows, id = udid(of: device), name = device.value(forKey: "name") ?? id
     if !query.isEmpty {
         let m = simulatorMatches(els, query)
         guard !m.isEmpty else { return "No element of \(name)'s front app is named \"\(query)\". Run describe without query to see all." }
         return "Elements of \(name) named \"\(query)\" (role, label, id, value, center x,y in points, size):\n" + m.map(\.line).joined(separator: "\n")
     }
-    return "Front app of \(name) (role, label, id, value, center x,y in points, size). Tap a center with tap x/y, or tap with target set to a label or id.\n"
-        + els.map { String(repeating: "  ", count: $0.depth) + $0.line }.joined(separator: "\n")
+    let lines = els.map { String(repeating: "  ", count: $0.depth) + $0.line }
+    let fullText = "Front app of \(name) (role, label, id, value, center x,y in points, size). Tap a center with tap x/y, or tap with target set to a label or id.\n"
+        + lines.joined(separator: "\n")
+    guard let owner else { return fullText }
+    let key = SimulatorDescriptionKey(owner: owner, deviceID: id)
+    let description = SimulatorDescription(screen: String(describing: screen), target: read.target, lines: lines)
+    return simulatorDescriptionLock.withLock {
+        let previous = simulatorDescriptions.updateValue(description, forKey: key)
+        simulatorDescriptionOrder.removeAll { $0 == key }
+        simulatorDescriptionOrder.append(key)
+        if simulatorDescriptionOrder.count > 32 { simulatorDescriptions.removeValue(forKey: simulatorDescriptionOrder.removeFirst()) }
+        guard !full, let previous else { return fullText }
+        return description.compact(since: previous, full: fullText)
+    }
 }
 func waitForSimulatorElement(_ device: NSObject, screen: ActiveScreen?, target: String, seconds: Double) throws -> (SimulatorElement, [SimulatorElement]) {
     let budget = SimulatorAXBudget(seconds: seconds)

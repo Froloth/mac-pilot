@@ -1,7 +1,7 @@
 // sim-pilot: iOS simulator launch/log/media/collaboration/budget CLI (standalone; xcrun/Foundation only).
 import Foundation
 
-let version = "1.6.0", realBundle = "com.kakao.talk", exitBudgetFull: Int32 = 3, exitOwnedByOther: Int32 = 4
+let version = "1.7.0", realBundle = "com.kakao.talk", exitBudgetFull: Int32 = 3, exitOwnedByOther: Int32 = 4
 let schemes: [(name: String, bundle: String)] = [
     ("Inhouse(iTeam)-Debug", "com.kakao.iPart.Talk"), ("Sandbox(iTeam)", "com.kakao.iPart.sandbox.Talk"),
     ("Real", "com.kakao.talk"), ("Alpha(iTeam)", "com.kakao.iPart.alpha.Talk"), ("Beta(CI)", "com.kakao.iPart.beta.Talk"),
@@ -11,7 +11,7 @@ let realWarning = "Real 스킴(com.kakao.talk)은 실서비스 앱이라 로그�
 func warn(_ message: String) { FileHandle.standardError.write(Data("sim-pilot: \(message)\n".utf8)) }
 func fail(_ message: String) -> Never { warn(message); exit(1) }
 func printJSON(_ object: Any) {
-    let data = try! JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+    let data = try! JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes])
     print(String(decoding: data, as: UTF8.self))
 }
 func readPlist(_ url: URL) -> [String: Any]? {

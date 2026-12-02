@@ -55,9 +55,37 @@ private func ptStr(_ pt: CGPoint) -> String { "(\(Int(pt.x)), \(Int(pt.y)))" }
 
 // MARK: - Apps
 
+typealias RenderedLine = (id: Int, parentID: Int?, line: String)
+/// Fills numbers that left the tree, so `elements[number]` stays aligned with element numbers.
+private let missingElement = AXUIElementCreateApplication(-1)
+
 final class Session {
     let app: NSRunningApplication, pid: pid_t, root: AXUIElement
-    var elements: [AXUIElement] = [], stateRevision = UUID(), stateWindow: AXUIElement?, stateBounds: CGRect?, opened: Date?, screenshotScale: CGFloat = 1
+    var stateRevision = UUID(), stateWindow: AXUIElement?, stateBounds: CGRect?, opened: Date?, screenshotScale: CGFloat = 1
+    /// Element numbers stay the same across reads of one window; a different window numbers from 0 again.
+    var elementByID: [Int: AXUIElement] = [:], nextElementID = 0, numberedWindow: AXUIElement?
+    /// The canonical tree last shown to each MCP client; act sends changes against that client's baseline.
+    var lastRenderedByClient: [UUID: (window: AXUIElement?, lines: [RenderedLine])] = [:]
+    struct NumberingState {
+        let elementByID: [Int: AXUIElement], nextElementID: Int, numberedWindow: AXUIElement?
+        let lastRenderedByClient: [UUID: (window: AXUIElement?, lines: [RenderedLine])]
+        let stateRevision: UUID, stateWindow: AXUIElement?, stateBounds: CGRect?
+    }
+    func saveNumbering() -> NumberingState {
+        NumberingState(elementByID: elementByID, nextElementID: nextElementID, numberedWindow: numberedWindow,
+                       lastRenderedByClient: lastRenderedByClient, stateRevision: stateRevision, stateWindow: stateWindow, stateBounds: stateBounds)
+    }
+    func restoreNumbering(_ saved: NumberingState) {
+        (elementByID, nextElementID, numberedWindow, lastRenderedByClient) = (saved.elementByID, saved.nextElementID, saved.numberedWindow, saved.lastRenderedByClient)
+        (stateRevision, stateWindow, stateBounds) = (saved.stateRevision, saved.stateWindow, saved.stateBounds)
+    }
+    var elements: [AXUIElement] {
+        get { (0..<((elementByID.keys.max() ?? -1) + 1)).map { elementByID[$0] ?? missingElement } }
+        set {
+            elementByID = [:]; for (i, e) in newValue.enumerated() where !CFEqual(e, missingElement) { elementByID[i] = e }
+            nextElementID = max(nextElementID, newValue.count)
+        }
+    }
     var name: String { app.localizedName ?? app.bundleIdentifier ?? "pid \(app.processIdentifier)" }
     init(app: NSRunningApplication) {
         self.app = app; pid = resolvedPid(app); root = AXUIElementCreateApplication(pid)
@@ -139,37 +167,90 @@ func resolveMenu(_ path: [String], session: Session) throws -> AXUIElement {
 
 // MARK: - State & capture
 
-func render(_ node: AXUIElement, indent: Int = 0, depth: Int = 0, includeChildren: Bool = true, lines: inout [String], elements: inout [AXUIElement]) {
-    guard depth < maxDepth, elements.count < maxElements else { return }
+/// Roles whose only action is Press; their lines omit `[Press]`, and `[]` marks one without any action.
+let impliedPressRoles: Set<String> = ["AXButton", "AXMenuItem", "AXCheckBox", "AXRadioButton", "AXPopUpButton"]
+struct TreeRow { let node: AXUIElement, indent: Int, parent: Int?, body: String }
+
+/// `parent` is the index in `rows` of the nearest shown ancestor.
+func render(_ node: AXUIElement, indent: Int = 0, depth: Int = 0, parent: Int? = nil, includeChildren: Bool = true, rows: inout [TreeRow]) {
+    guard depth < maxDepth, rows.count < maxElements else { return }
     let role = axRole(node) ?? "AXUnknown", title = string(node, kAXTitleAttribute)
     let fields: [(String, String?)] = [("id", string(node, kAXIdentifierAttribute)),
         ("desc", string(node, kAXDescriptionAttribute).flatMap { $0 == title ? nil : $0 }),
         ("value", role == "AXScrollBar" ? nil : string(node, kAXValueAttribute).flatMap { $0 == title ? nil : $0 }),
         ("placeholder", string(node, kAXPlaceholderValueAttribute))]
     let actions = actionNames(node).filter { !quietActions.contains($0) }
-    var childIndent = indent
+    var childIndent = indent, childParent = parent
     if title != nil || fields.contains(where: { $0.1 != nil }) || !actions.isEmpty || !containerRoles.contains(role) {
         let sub = string(node, kAXSubroleAttribute).map { "/" + $0.dropFirst(2) } ?? ""
-        var parts = ["\(elements.count)", String(role.dropFirst(2)) + sub] + (title.map { ["\"\($0)\""] } ?? [])
+        var parts = [String(role.dropFirst(2)) + sub] + (title.map { ["\"\($0)\""] } ?? [])
             + fields.compactMap { k, v in v.map { "\(k)=\"\($0)\"" } }
-        if !actions.isEmpty { parts.append("[" + actions.map(actionLabel).joined(separator: ",") + "]") }
+        if !impliedPressRoles.contains(role) { if !actions.isEmpty { parts.append("[" + actions.map(actionLabel).joined(separator: ",") + "]") } }
+        else if actions != ["AXPress"] { parts.append("[" + actions.map(actionLabel).joined(separator: ",") + "]") }
         parts += [(kAXEnabledAttribute, false, "disabled"), (kAXFocusedAttribute, true, "focused"), (kAXSelectedAttribute, true, "selected")]
             .compactMap { flag(node, $0.0) == $0.1 ? $0.2 : nil }
         if isSettable(node, kAXValueAttribute) { parts.append("editable") }
-        lines.append(String(repeating: "  ", count: indent) + parts.joined(separator: " "))
-        elements.append(node); childIndent += 1
+        rows.append(TreeRow(node: node, indent: indent, parent: parent, body: parts.joined(separator: " ")))
+        childIndent += 1; childParent = rows.count - 1
     }
-    if includeChildren { children(node).forEach { render($0, indent: childIndent, depth: depth + 1, lines: &lines, elements: &elements) } }
+    if includeChildren { children(node).forEach { render($0, indent: childIndent, depth: depth + 1, parent: childParent, rows: &rows) } }
+}
+
+/// Keeps the number of each element already numbered in the same window; new elements get new numbers.
+private func number(_ rows: [TreeRow], window: AXUIElement?, session s: Session) -> [Int] {
+    let same = window.map { w in s.numberedWindow.map { CFEqual($0, w) } ?? false } ?? (s.numberedWindow == nil)
+    var reuse: [AXUIElement: Int] = [:], map: [Int: AXUIElement] = [:]
+    if same { for (id, e) in s.elementByID { reuse[e] = id } }
+    else { s.nextElementID = 0; s.lastRenderedByClient.removeAll() }
+    let ids = rows.map { row -> Int in
+        let id = reuse.removeValue(forKey: row.node) ?? { defer { s.nextElementID += 1 }; return s.nextElementID }()
+        map[id] = row.node; return id
+    }
+    s.elementByID = map; s.numberedWindow = window; return ids
+}
+
+private func shortLine(_ line: String) -> String {
+    let parts = line.trimmingCharacters(in: .whitespaces).split(separator: " ", maxSplits: 2).map(String.init)
+    guard parts.count > 1 else { return "" }
+    guard parts.count > 2, parts[2].hasPrefix("\""), let end = parts[2].dropFirst().firstIndex(of: "\"") else { return parts[1] }
+    return parts[1] + " " + parts[2][...end]
+}
+
+/// Changed lines from `old` to `new`, or nil when kept elements changed order (a delta cannot show that).
+private func treeChanges(from old: [RenderedLine], to new: [RenderedLine]) -> [String]? {
+    let before = Dictionary(old.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a }), now = Set(new.map(\.id))
+    guard new.map(\.id).filter({ before[$0] != nil }) == old.map(\.id).filter(now.contains) else { return nil }
+    var out: [String] = []
+    for l in new {
+        let text = l.line.trimmingCharacters(in: .whitespaces), place = l.parentID.map { " (in \($0))" } ?? " (top level)"
+        if let o = before[l.id] {
+            if o.line != l.line || o.parentID != l.parentID { out.append("~ " + text + (o.parentID != l.parentID ? place : "")) }
+        } else { out.append("+ " + text + (l.parentID.map { " (in \($0))" } ?? "")) }
+    }
+    return out + old.filter { !now.contains($0.id) }.map { "- \($0.id) " + shortLine($0.line) }
 }
 
 func state(of session: Session, screenshot: Bool, guides: Bool = false) throws -> [[String: Any]] {
+    try state(of: session, screenshot: screenshot, guides: guides, delta: false, commit: false)
+}
+
+/// `commit` records the tree as shown to the agent. `delta` sends only the changes since that tree
+/// when the window is the same and the changes are few; otherwise the full tree.
+func state(of session: Session, screenshot: Bool, guides: Bool, delta: Bool, commit: Bool) throws -> [[String: Any]] {
     let window = frontWindow(of: session)
     (session.stateRevision, session.stateWindow, session.stateBounds) = (UUID(), window, window.flatMap(frame))
-    var lines: [String] = [], elements: [AXUIElement] = []
-    if let window { render(window, lines: &lines, elements: &elements) }
-    let windowCount = elements.count
-    statusItems(of: session).forEach { render($0, includeChildren: false, lines: &lines, elements: &elements) }
-    session.elements = elements
+    var rows: [TreeRow] = []
+    if let window { render(window, rows: &rows) }
+    let windowCount = rows.count
+    statusItems(of: session).forEach { render($0, includeChildren: false, rows: &rows) }
+    let ids = number(rows, window: window, session: session)
+    let rendered: [RenderedLine] = zip(rows, ids).map { r, id in
+        (id, r.parent.map { ids[$0] }, String(repeating: "  ", count: r.indent) + "\(id) " + r.body)
+    }
+    var lines = rendered.map(\.line)
+    let clientID = currentSession?.activityID
+    let shown: (window: AXUIElement?, lines: [RenderedLine]) = clientID.flatMap { session.lastRenderedByClient[$0] } ?? (nil, [])
+    if commit, let clientID { session.lastRenderedByClient[clientID] = (window, rendered) }
     guard let window else {
         let menus = element(attribute(session.root, kAXMenuBarAttribute)).map(menuItems) ?? []
         let hdr = lines.isEmpty
@@ -177,10 +258,17 @@ func state(of session: Session, screenshot: Bool, guides: Bool = false) throws -
             : "App: \(session.name) has no window. Use a numbered status item with act."
         return [["type": "text", "text": ([hdr] + lines).joined(separator: "\n")]]
     }
-    var header = [windowHeader(window, session), "\(elements.count) elements. Use these numbers in act; they change after each call."]
-    if elements.count >= maxElements { header.append("The tree was cut at \(maxElements) elements.") }
-    let bounds = session.stateBounds ?? .zero, frames: [CGRect?] = guides ? elements.prefix(windowCount).map(frame) : []
-    let allBoxes = guideBoxes(frames, within: bounds), boxes = Array(allBoxes.prefix(maxGuideBoxes))
+    var header = [windowHeader(window, session), "\(rows.count) elements. Use these numbers in act; they stay the same while this window is in front. Button, MenuItem, CheckBox, RadioButton and PopUpButton take Press unless [actions] or [] are shown."]
+    let cut = rows.count >= maxElements ? ["The tree was cut at \(maxElements) elements."] : []
+    header += cut
+    if delta, !guides, let before = shown.window, CFEqual(before, window), let changes = treeChanges(from: shown.lines, to: rendered),
+       changes.count <= max(4, Int(Double(rendered.count) * 0.40)) {
+        let short = [windowHeader(window, session)] + cut
+            + (changes.isEmpty ? ["No change."] : ["Changes (other numbers stay valid; get_app_state or tree:\"full\" gives full tree):"] + changes)
+        if short.joined(separator: "\n").count < (header + lines).joined(separator: "\n").count { (header, lines) = (short, []) }
+    }
+    let bounds = session.stateBounds ?? .zero, frames: [CGRect?] = guides ? rows.prefix(windowCount).map { frame($0.node) } : []
+    let allBoxes = guideBoxes(frames, within: bounds, numbers: Array(ids.prefix(windowCount))), boxes = Array(allBoxes.prefix(maxGuideBoxes))
     let jpeg = screenshot ? capture(session: session, window: window, guides: guides ? boxes : nil) : nil
     if guides {
         if jpeg == nil { session.screenshotScale = 1; header.append("@x,y w×h are window points from the top left.") }
@@ -302,8 +390,7 @@ func run(_ action: [String: Any], session: Session) throws -> String {
     func req(_ k: String) throws -> String { try axNeed(action.str(k), "\(type) needs \"\(k)\".") }
     func target(cursor: Bool = true) throws -> (Int, AXUIElement) {
         let i = try axNeed(action["element"] as? Int, "\(type) needs \"element\".")
-        try axCheck(session.elements.indices.contains(i), "No element \(i) in the latest tree of \(session.name). Call get_app_state.")
-        let node = session.elements[i]; if cursor { showCursor(on: node, pid: pid) }; return (i, node)
+        let node = try axNeed(session.elementByID[i], "No element \(i) in the latest tree of \(session.name). Call get_app_state."); if cursor { showCursor(on: node, pid: pid) }; return (i, node)
     }
     func screenPoint(_ xk: String, _ yk: String) throws -> CGPoint {
         guard let x = action.dbl(xk), let y = action.dbl(yk) else { throw ToolError("\(type) needs \"\(xk)\" and \"\(yk)\".") }
@@ -400,7 +487,8 @@ func bringToFront(_ s: Session, window: AXUIElement?) {
     if let window { axPerform(window, kAXRaiseAction) }; activateApp(s.app, root: s.root, pid: s.pid); usleep(300_000)
 }
 private func plainTree(_ s: Session) -> String? {
-    let seen = s.elements; defer { s.elements = seen }; return try? state(of: s, screenshot: false)[0]["text"] as? String
+    let saved = s.saveNumbering(); defer { s.restoreNumbering(saved) }
+    return try? state(of: s, screenshot: false)[0]["text"] as? String
 }
 
 private func verifiedText(_ verify: [String: Any], tree: String, before: String?, session: Session, window: AXUIElement, decorated: Bool) -> String {
@@ -427,7 +515,7 @@ private func verifiedText(_ verify: [String: Any], tree: String, before: String?
 
 func act(_ actions: [[String: Any]], session: Session, foreground asked: Bool, screenshot: Bool, guides: Bool = false,
          verify: [String: Any]? = nil, goal: String? = nil, chain: String? = nil,
-         inputMode: String = modes()["input"] ?? "auto", admission: DesktopAttempt? = nil) throws -> [String: Any] {
+         inputMode: String = modes()["input"] ?? "auto", admission: DesktopAttempt? = nil, fullTree: Bool = false) throws -> [String: Any] {
     try axCheck(session.pid != getpid(),
                 "act does not operate mac-cu's own windows (it would stop mac-cu). The simulator window is for the user to use; operate the simulator with the simulator tool.")
     try axCheck(!((asked || chain != nil) && inputMode == "background"),
@@ -466,7 +554,9 @@ func act(_ actions: [[String: Any]], session: Session, foreground asked: Bool, s
         }
     }
     var content: [[String: Any]]
-    do { content = try state(of: session, screenshot: screenshot, guides: guides) } catch {
+    // verify compares and may show the full tree or hide it when sure; clear this client's delta base so the next act never diffs against a pre-verify tree.
+    if verify != nil, let clientID = currentSession?.activityID { session.lastRenderedByClient.removeValue(forKey: clientID) }
+    do { content = try state(of: session, screenshot: screenshot, guides: guides, delta: verify == nil && !fullTree, commit: verify == nil) } catch {
         failed = failed ?? "Could not read the resulting state: \(error)"
         if let held { closeDesktopFocus(held) }
         content = [["type": "text", "text": "Inspect state before repeating any actions."]]

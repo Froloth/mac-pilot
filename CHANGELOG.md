@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.9.0 — 2026-12-03
+
+mac-computer-use 1.40.0, simulator-pilot 1.11.0.
+
+- 동일 동작 기준 에이전트 LLM 토큰 사용량을 절반 이상 절감했다.
+  - **MCP 도구 스키마(`tools/list`)**: 8개 도구와 모든 인자·열거값·안전 계약을 보존하면서 스키마 길이를 21,714자 → 약 9K자(BPE 토큰 약 -57% 이상)로 압축했다.
+  - **데스크톱 AX(`get_app_state` / `act`)**: 같은 창이 전면에 유지되는 동안 `CFEqual` 기반 안정 요소 번호를 유지하고(가이드 박스 번호도 안정 ID와 일치), Press 단독 버튼류의 중복 `[Press]`를 생략하며, `act`는 기본적으로 클라이언트별 delta만 반환한다(`tree: "full"` 또는 `get_app_state`로 전체 트리 복원).
+  - **브라우저(`browser`)**: 안정 DOM ID 기반 `page` delta와 `click`/`fill`/`key`/`navigate`/`select_tab`의 `read: true` 폴딩을 추가했고, `extension`/`devtools` CDP 스크린샷을 2× Retina 대신 1× CSS 픽셀로 축소해 비전 토큰을 75% 절감했다.
+  - **시뮬레이터(`simulator`) & `sim-pilot`**: `describe` delta와 `tap`/`swipe`/`type`/`press`/`button`/`key`의 `describe: true` 폴딩(`tree: "full"` 지원)을 추가했고, `sim-pilot` JSON 출력을 compact 포맷으로 전환했다.
+  - **실물 기기(`device`) & `webinspector`**: `xctestDescribe`/`xctestStatus`/`xctestWait`의 `content[0].text` 중복 JSON을 요약 텍스트로 대체(전체 `structuredContent` 유지)하고, `webinspector`의 `Location`/`Referer` 헤더 URL 토큰 마스킹을 보강했다.
+  - **스킬·레퍼런스 문서**: 거대 단일 문서(`operations.md`, 38.3KB)를 도구별 레퍼런스(`apps.md`, `browser.md`, `simulator.md`, `webinspector.md`, `verify-decide.md`, `setup.md`)로 분리하고 두 `SKILL.md` 및 `simulator-pilot` 문서를 간결하게 재편해 작업별 로드 토큰을 40–86% 절감했다.
+
 ## 1.8.0 — 2026-12-03
 
 mac-computer-use 1.39.0, simulator-pilot 1.10.2.

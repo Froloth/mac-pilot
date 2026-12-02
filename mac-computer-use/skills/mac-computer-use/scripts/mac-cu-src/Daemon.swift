@@ -120,7 +120,10 @@ func serve(_ fd: Int32, host: String?) {
         return true
     }
     conn.disconnect()
-    handleQueue.async { endPhysicalXCTest(owner: conn.activityID); releaseDesktopFocus(owner: conn); desktopForgetAttempts(conn) }
+    handleQueue.async {
+        endPhysicalXCTest(owner: conn.activityID); releaseDesktopFocus(owner: conn); desktopForgetAttempts(conn)
+        sessions.values.forEach { $0.lastRenderedByClient.removeValue(forKey: conn.activityID) }
+    }
     connectionsLock.withLock { connections.removeAll { $0 === conn } }
     handleQueue.async { close(fd) }
 }

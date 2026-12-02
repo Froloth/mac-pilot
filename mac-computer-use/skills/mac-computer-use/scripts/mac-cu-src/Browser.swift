@@ -46,7 +46,16 @@ class CDPEngine: BrowserEngine {
         if let d = r.dict("exceptionDetails") { throw ToolError("JavaScript error: \(d.dict("exception")?["description"] ?? d["text"] ?? "")") }
         return r.dict("result")?["value"]
     }
-    override func screenshot() throws -> String? { try cdp("Page.captureScreenshot", ["format": "jpeg", "quality": 70]).str("data") }
+    override func screenshot() throws -> String? {
+        let dpr = (try? evaluate("window.devicePixelRatio")) as? Double ?? 1
+        guard let jpeg = try cdp("Page.captureScreenshot", ["format": "jpeg", "quality": 70]).str("data") else { return nil }
+        guard dpr.isFinite, dpr > 1.05,
+              let data = Data(base64Encoded: jpeg),
+              let image = NSBitmapImageRep(data: data)?.cgImage else { return jpeg }
+        let size = CGSize(width: max(1, (Double(image.width) / dpr).rounded()),
+                          height: max(1, (Double(image.height) / dpr).rounded()))
+        return try jpegBase64(image, size: size)
+    }
     override func responseBody(_ requestID: String) throws -> String {
         let r = try cdp("Network.getResponseBody", ["requestId": requestID]), body = r.str("body") ?? ""
         if r.bool("base64Encoded") == true { return "Binary body, \(body.count * 3 / 4) bytes." }
@@ -124,13 +133,25 @@ private let consoleHook = """
     """
 private func pageScript(textLimit: Int, mark: Bool = true) -> String {
     """
-    (() => { const mark = \(mark), out = [], clean = s => String(s || '').replace(/\\s+/g, ' ').trim().slice(0, 80); let n = 0;
+    (() => { const mark = \(mark), out = [], clean = s => String(s || '').replace(/\\s+/g, ' ').trim().slice(0, 80);
       const sel = 'a[href],button,input,select,textarea,summary,[role=button],[role=link],[role=checkbox],[role=radio],[role=tab],[role=menuitem],[role=option],[role=switch],[role=textbox],[contenteditable=""],[contenteditable=true],[onclick]';
-      if (mark) document.querySelectorAll('[data-mcu]').forEach(e => e.removeAttribute('data-mcu'));
+      let state = window.__mcuPage;
+      if (mark && !state) {
+        document.querySelectorAll('[data-mcu]').forEach(e => e.removeAttribute('data-mcu'));
+        state = window.__mcuPage = {id: crypto.getRandomValues(new Uint32Array(4)).join('.'), ids: new WeakMap(), marked: new Map()};
+        window.__mcuNextId = 0;
+      }
+      let next = window.__mcuNextId ?? 0;
+      const marked = new Map();
       for (const el of document.querySelectorAll(sel)) {
         const r = el.getBoundingClientRect(), st = getComputedStyle(el);
         if (!r.width || !r.height || st.visibility === 'hidden' || st.display === 'none') continue;
-        if (n >= 500) break; if (mark) el.setAttribute('data-mcu', n);
+        if (out.length >= 500) break;
+        const n = state?.ids.get(el) ?? next++;
+        if (mark) {
+          state.ids.set(el, n); marked.set(n, el);
+          if (el.getAttribute('data-mcu') !== String(n)) el.setAttribute('data-mcu', n);
+        }
         const field = el.matches('textarea,select') || (el.tagName === 'INPUT' && !/^(submit|button|reset|image|checkbox|radio)$/.test(el.type));
         const label = clean(el.getAttribute('aria-label') || (field ? '' : el.innerText || el.value) || el.title || el.alt);
         const value = el.tagName === 'SELECT' ? el.selectedOptions[0]?.text : el.value;
@@ -139,15 +160,25 @@ private func pageScript(textLimit: Int, mark: Bool = true) -> String {
         if (field && value) line += el.type === 'password' ? ' value=(hidden)' : ' value="' + clean(value) + '"';
         if (el.placeholder) line += ' placeholder="' + clean(el.placeholder) + '"'; if (el.href) line += ' href=' + String(el.href).slice(0, 120);
         if (el.checked) line += ' checked'; if (el.disabled) line += ' disabled'; if (r.bottom < 0 || r.top > innerHeight) line += ' offscreen';
-        out.push(line); n++; }
+        out.push(line); }
+      if (mark) {
+        for (const [id, el] of state.marked) if (!marked.has(id)) el.removeAttribute('data-mcu');
+        state.marked = marked;
+        window.__mcuNextId = next;
+      }
       const text = (document.body ? document.body.innerText : '').replace(/\\n{3,}/g, '\\n\\n');
-      return {title: document.title, url: location.href, ready: document.readyState, elements: out, text: text.slice(0, \(textLimit)), textLength: text.length};
+      let hash = 0x811c9dc5, secondHash = 5381;
+      if (mark) for (let i = 0; i < text.length; i++) {
+        const c = text.charCodeAt(i); hash = Math.imul(hash ^ c, 0x01000193); secondHash = Math.imul(secondHash, 33) ^ c;
+      }
+      return {documentID: state?.id, title: document.title, url: location.href, ready: document.readyState,
+              elements: out, text: text.slice(0, \(textLimit)), textLength: text.length, textHash: hash + ':' + secondHash};
     })()
     """
 }
 func jsString(_ text: String) -> String { String(String(decoding: encodeJSON([text])!, as: UTF8.self).dropFirst().dropLast()) }
 private func elementScript(_ index: Int, _ body: String) -> String {
-    "(() => { const el = document.querySelector('[data-mcu=\"\(index)\"]'); if (!el) return 'No element \(index). Read the page again with the page action.'; el.scrollIntoView({block: 'center', behavior: 'instant'}); \(body) })()"
+    "(() => { const state = window.__mcuPage, el = state ? state.marked.get(\(index)) : document.querySelector('[data-mcu=\"\(index)\"]'); if (!el?.isConnected || el.ownerDocument !== document) return 'No element \(index). Read the page again with the page action.'; el.scrollIntoView({block: 'center', behavior: 'instant'}); \(body) })()"
 }
 private func fillScript(_ index: Int, _ text: String) -> String {
     elementScript(index, "el.focus(); const v = \(jsString(text)); if (el.isContentEditable) el.textContent = v; else { const d = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value'); if (d && d.set) d.set.call(el, v); else el.value = v; } el.dispatchEvent(new Event('input', {bubbles: true})); el.dispatchEvent(new Event('change', {bubbles: true})); return 'filled';")
@@ -473,13 +504,70 @@ func browserEngine(_ name: String?, browser: String?) throws -> BrowserEngine {
     default: throw ToolError("engine is \"apple_events\", \"extension\" or \"devtools\".")
     }
 }
+private struct BrowserPage {
+    let documentID: String?, url: String, header: String, elements: [String]
+    let textHash: String?, textLength: Int, textSection: String, fullPage: String
+
+    init(_ page: [String: Any]) {
+        documentID = page.str("documentID")
+        url = page.str("url") ?? ""
+        header = "Tab: \(page["title"] ?? "") — \(url) (\(page["ready"] ?? ""))"
+        elements = page["elements"] as? [String] ?? []
+        textHash = page.str("textHash")
+        textLength = page.int("textLength") ?? 0
+        let shown = page.str("text") ?? ""
+        textSection = "Text\(textLength > shown.count ? " (first \(shown.count) of \(textLength) characters; set text_limit for more)" : ""):\n\(shown)"
+        fullPage = "\(header)\n\(elements.count) elements. Use these numbers with click and fill; read the page again after it changes.\n\(elements.joined(separator: "\n"))\n\n\(textSection)"
+    }
+
+    func compact(since previous: BrowserPage) -> String {
+        guard url == previous.url else { return fullPage }
+        let old = previous.elements.map { ($0.prefix { $0 != " " }, $0) }
+        let new = elements.map { ($0.prefix { $0 != " " }, $0) }
+        let oldByID = Dictionary(old, uniquingKeysWith: { first, _ in first })
+        let newIDs = Set(new.map(\.0))
+        guard old.map(\.0).filter(newIDs.contains) == new.map(\.0).filter({ oldByID[$0] != nil }) else { return fullPage }
+        var changes = new.compactMap { id, line -> String? in
+            guard let prior = oldByID[id] else { return "+ " + line }
+            return line == prior ? nil : "~ " + line
+        }
+        changes += old.compactMap { id, line in newIDs.contains(id) ? nil : "- " + line }
+        guard changes.count * 5 <= max(old.count, new.count) * 2 else { return fullPage }
+        let sameText = textHash != nil && textHash == previous.textHash && textSection == previous.textSection
+        let delta = ([header == previous.header ? "Page changes (tree:\"full\" for whole page):" : header] + changes
+                     + [sameText ? "Text unchanged (\(textLength) chars)." : textSection]).joined(separator: "\n")
+        return delta.utf8.count < fullPage.utf8.count ? delta : fullPage
+    }
+}
+
+private struct BrowserPageKey: Hashable { let owner: UUID, engine: String, documentID: String }
+// Only pages returned by the tool advance the delta baseline. Decide and verify use full reads.
+private let browserPageLock = NSLock()
+private var browserPages: [BrowserPageKey: BrowserPage] = [:]
+private var browserPageOrder: [BrowserPageKey] = []
+
+private func browserPageResponse(_ engine: BrowserEngine, args: [String: Any]) throws -> String {
+    let page = BrowserPage(try engine.evaluate(pageScript(textLimit: args.int("text_limit") ?? 4000)) as? [String: Any] ?? [:])
+    guard let owner = currentSession?.activityID, let documentID = page.documentID else { return page.fullPage }
+    let key = BrowserPageKey(owner: owner, engine: args.str("engine") ?? "apple_events", documentID: documentID)
+    return browserPageLock.withLock {
+        let priorTab = browserPageOrder.last { $0.owner == key.owner && $0.engine == key.engine }
+        let previous = browserPages.updateValue(page, forKey: key)
+        browserPageOrder.removeAll { $0 == key }
+        browserPageOrder.append(key)
+        if browserPageOrder.count > 32 { browserPages.removeValue(forKey: browserPageOrder.removeFirst()) }
+        guard args.str("tree") != "full", priorTab == key, let previous else { return page.fullPage }
+        return page.compact(since: previous)
+    }
+}
+
 func readPage(_ engine: BrowserEngine, textLimit: Int = 4000, mark: Bool = true) throws -> (text: String, elements: [String]) {
-    let page = try engine.evaluate(pageScript(textLimit: textLimit, mark: mark)) as? [String: Any] ?? [:]
-    let el = page["elements"] as? [String] ?? [], len = page.int("textLength") ?? 0, shown = page.str("text") ?? ""
-    return ("Tab: \(page["title"] ?? "") — \(page["url"] ?? "") (\(page["ready"] ?? ""))\n\(el.count) elements. Use these numbers with click and fill; read the page again after it changes.\n\(el.joined(separator: "\n"))\n\nText\(len > shown.count ? " (first \(shown.count) of \(len) characters; set text_limit for more)" : ""):\n\(shown)", el)
+    let page = BrowserPage(try engine.evaluate(pageScript(textLimit: textLimit, mark: mark)) as? [String: Any] ?? [:])
+    return (page.fullPage, page.elements)
 }
 func browserTool(_ args: [String: Any]) throws -> [String: Any] {
-    guard let action = args.str("action") else { throw ToolError("browser needs \"action\".") }
+    guard let requestedAction = args.str("action") else { throw ToolError("browser needs \"action\".") }
+    let action = requestedAction == "select" ? "select_tab" : requestedAction
     let engine = try browserEngine(args.str("engine"), browser: args.str("browser"))
     let verify = Set(["open", "navigate", "select_tab", "back", "forward", "reload", "click", "fill", "key"]).contains(action) ? args.dict("verify") : nil
     let before = verify == nil ? nil : try? readPage(engine, mark: false).text
@@ -499,7 +587,7 @@ func browserTool(_ args: [String: Any]) throws -> [String: Any] {
     case "close_tab": let t = try req("tab"); try engine.nav(action, t); text = "Closed tab \(t)."
     case "back", "forward", "reload": try engine.nav(action, ""); text = "\(action): " + (try wait15())
     case "js": text = json(try engine.evaluate(try req("code")))
-    case "page": text = try readPage(engine, textLimit: args["text_limit"] as? Int ?? 4000).text
+    case "page": text = try browserPageResponse(engine, args: args)
     case "click": text = try engine.click(try idx())
     case "fill": text = try engine.fill(try idx(), args.str("text") ?? "")
     case "key": text = try engine.press(try req("key"))
@@ -514,7 +602,20 @@ func browserTool(_ args: [String: Any]) throws -> [String: Any] {
     case "quit": try engine.quit(); text = "Closed the devtools Chrome."
     default: throw ToolError("Unknown browser action \"\(action)\".")
     }
-    if let verify { text += "\n\n" + verifyPage(engine, verify, before: before) }
+    if let verify {
+        if let owner = currentSession?.activityID {
+            let eng = args.str("engine") ?? "apple_events"
+            browserPageLock.withLock {
+                browserPageOrder.removeAll { $0.owner == owner && $0.engine == eng }
+                browserPages = browserPages.filter { !($0.key.owner == owner && $0.key.engine == eng) }
+            }
+        }
+        text += "\n\n" + verifyPage(engine, verify, before: before)
+    }
+    if args.bool("read") == true, ["click", "fill", "key", "navigate", "select_tab"].contains(action) {
+        do { text += "\n\n" + (try browserPageResponse(engine, args: args)) }
+        catch { text += "\n\nPage read failed: " + ((error as? ToolError)?.message ?? error.localizedDescription) }
+    }
     if action != "quit", let pid = engine.pid, let app = NSRunningApplication(processIdentifier: pid) {
         let s = sessions[pid] ?? Session(app: app); sessions[pid] = s
         if let w = frontWindow(of: s) { text = "Window: \"\(string(w, kAXTitleAttribute) ?? "")\", App: \(s.name).\n" + text }

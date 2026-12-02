@@ -51,8 +51,8 @@ func showGuides(_ boxes: [GuideBox], pid: pid_t) {
 
 func stepText(_ action: [String: Any], session: Session) -> String {
     var name = ""
-    if let i = action.int("element"), session.elements.indices.contains(i) {
-        let label = [kAXTitleAttribute, kAXDescriptionAttribute].lazy.compactMap { string(session.elements[i], $0) }.first { !$0.isEmpty }
+    if let i = action.int("element"), let element = session.elementByID[i] {
+        let label = [kAXTitleAttribute, kAXDescriptionAttribute].lazy.compactMap { string(element, $0) }.first { !$0.isEmpty }
         name = " · " + (label.map { String($0.prefix(30)) } ?? "요소 \(i)")
     }
     let len = action.str("text").map { " (\($0.count)자)" } ?? ""

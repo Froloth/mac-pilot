@@ -8,6 +8,27 @@ import System
 private var activePhysicalTest: PhysicalXCTestSession?
 private func ensure(_ ok: Bool, _ msg: String) throws { if !ok { throw ToolError(msg) } }
 
+private func xctestSummary(_ payload: [String: Any], action: String) -> String? {
+    switch action {
+    case "xctestDescribe":
+        guard let rows = payload.dicts("elements") else { return nil }
+        var lines = ["XCTest: \(rows.count) elements\(payload.bool("truncated") == true ? " (truncated)" : "")."]
+        for row in rows {
+            let indent = String(repeating: "  ", count: min(32, max(0, row.int("depth") ?? 0)))
+            var fields = ["\(row["type"] ?? "?")"]
+            if let label = row.str("label"), !label.isEmpty { fields.append(String(reflecting: label)) }
+            if let id = row.str("identifier"), !id.isEmpty { fields.append("id=" + String(reflecting: id)) }
+            if let value = row.str("value") { fields.append("value=" + String(reflecting: value)) }
+            if row.bool("enabled") == false { fields.append("disabled") }
+            lines.append(indent + fields.joined(separator: " "))
+        }
+        return lines.joined(separator: "\n")
+    case "xctestStatus": return payload.str("state").map { "XCTest: \($0)." }
+    case "xctestWait": return payload.bool("found").map { $0 ? "Found." : "No match." }
+    default: return nil
+    }
+}
+
 @discardableResult
 func endPhysicalXCTest(owner: UUID) -> Bool {
     guard let runner = activePhysicalTest, runner.owner == owner else { return false }
@@ -29,7 +50,8 @@ func physicalAgentDeviceTool(_ args: [String: Any]) throws -> [String: Any] {
     }
     guard let id, client.physicalTestAllowed == id else { throw ToolError("Use device allow with this UUID in this MCP connection first.") }
     func reply(_ payload: [String: Any]) throws -> [String: Any] {
-        var out = textResult(String(decoding: try JSONSerialization.data(withJSONObject: payload), as: UTF8.self))
+        let text = try xctestSummary(payload, action: action) ?? String(decoding: JSONSerialization.data(withJSONObject: payload), as: UTF8.self)
+        var out = textResult(text)
         out["structuredContent"] = payload; return out
     }
     if action == "xctestStart" {

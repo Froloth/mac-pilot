@@ -491,8 +491,22 @@ func executeSimulatorCommand(_ arguments: [String: Any], device: NSObject, activ
             cleanup.keys.forEach { link.key($0, down: false) }
             cleanup.contacts.forEach { link.touch($0.0, phase: 2, screen: cleanup.screen, second: $0.1) }
         }
-        let result = try simulatorDeviceTool(arguments, device: device)
+        var result = try simulatorDeviceTool(arguments, device: device, owner: activity.connection)
         if ["hinge", "rotate", "button"].contains(activity.action) { observeSimulator(device, for: 4) }
+        if arguments.bool("describe") == true, ["tap", "swipe", "type", "press", "button", "key"].contains(activity.action),
+           result.bool("isError") != true, var content = result.dicts("content"), let text = content.first?.str("text") {
+            usleep(250_000)
+            let description: String
+            do {
+                let screen = try activeScreen(of: device, readback: displays(of: id))
+                description = try describeSimulator(device, screen: screen, query: "", owner: activity.connection,
+                                                    full: arguments.str("tree") == "full")
+            } catch {
+                description = "Describe failed: " + ((error as? ToolError)?.message ?? error.localizedDescription)
+            }
+            content[0]["text"] = text + "\n\n" + description
+            result["content"] = content
+        }
         DispatchQueue.main.async { [weak window] in window?.commandFinished(activity, response: result) }
         return result
     } catch {
@@ -503,7 +517,7 @@ func executeSimulatorCommand(_ arguments: [String: Any], device: NSObject, activ
     }
 }
 
-private func simulatorDeviceTool(_ arguments: [String: Any], device: NSObject) throws -> [String: Any] {
+private func simulatorDeviceTool(_ arguments: [String: Any], device: NSObject, owner: UUID?) throws -> [String: Any] {
     let action = arguments.str("action") ?? "", id = udid(of: device), started = ProcessInfo.processInfo.systemUptime
     let raw = simulatorCommandNeedsActiveScreen(action) ? displays(of: id) : nil
     let screen = try simulatorCommandNeedsActiveScreen(action) ? activeScreen(of: device, readback: raw) : nil
@@ -560,7 +574,10 @@ private func simulatorDeviceTool(_ arguments: [String: Any], device: NSObject) t
         return reply("AX: \(res["state"] ?? "unknown") · \(res["delivery"] ?? "unknown")", structured: [
             "axResult": res, "axBinding": ["captureID": env["captureID"] ?? "", "nodeID": env["nodeID"] ?? ""]])
     case "describe":
-        guard arguments.bool("inspection") == true else { return textResult(try describeSimulator(device, screen: screen, query: arguments.str("query") ?? "")) }
+        guard arguments.bool("inspection") == true else {
+            return textResult(try describeSimulator(device, screen: screen, query: arguments.str("query") ?? "",
+                                                    owner: owner, full: arguments.str("tree") == "full"))
+        }
         let pid = try simulatorFrontPid(device); var hitTest = false
         let els = try simulatorElements(device, screen: screen) { _, objs in hitTest = objs.first?.responds(to: NSSelectorFromString("accessibilityHitTest:")) ?? false }
         guard try simulatorFrontPid(device) == pid else { throw ToolError("조회 중 전면 앱이 바뀌었습니다. 다시 읽으세요.") }

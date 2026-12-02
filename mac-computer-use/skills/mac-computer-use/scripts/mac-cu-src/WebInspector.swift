@@ -380,13 +380,14 @@ private let sensitiveHeaders: Set<String> = ["ka-tgt", "authorization", "proxy-a
 private func redactHeader(_ name: String, _ value: Any) -> String {
     let v = "\(value)", n = name.lowercased()
     if n == "cookie" { return "<\(v.split(separator: ";").map { $0.split(separator: "=").first?.trimmingCharacters(in: .whitespaces) ?? "" }.joined(separator: ", "))>" }
+    if n == "location" || n == "referer" { return redactURL(v) }
     return sensitiveHeaders.contains(n) ? "<\(v.count) characters hidden>" : v
 }
 private func redactURL(_ url: Any?) -> String {
     "\(url ?? "")".replacing(#/(?i)([?&](?:token|tgt|ka_tgt|access_token|refresh_token|code|ticket)=)[^&#]+/#) { "\($0.1)<hidden>" }
 }
 private func pageLabel(_ c: Candidate) -> String {
-    "\(c.ref)  \(c.page.type.replacingOccurrences(of: "WIRType", with: ""))  \"\(c.page.title)\"  \(redactURL(c.page.url))"
+    "\(c.ref) \(c.page.type.replacingOccurrences(of: "WIRType", with: "")) \"\(c.page.title)\" \(redactURL(c.page.url))"
 }
 
 private func withWebPage<T>(_ args: [String: Any], _ body: (RWIClient, Candidate) throws -> T) throws -> T {
@@ -424,10 +425,10 @@ func webInspectorTool(_ args: [String: Any]) throws -> [String: Any] {
             let hdr = "[\(c.kind)] \(c.name) \(c.version.isEmpty ? "" : "(iOS \(c.version)) ")\(c.id)"
             if let e = c.error { return [hdr, "  error: \(e)"] }
             let shown = c.apps.filter { !($0.pages ?? []).isEmpty }
-            if shown.isEmpty { return [hdr, "  (no page to inspect)"] }
+            if shown.isEmpty { return [hdr, "  No pages."] }
             return [hdr] + shown.flatMap { a in
-                ["  \(a.name) \(a.bundleID) \(a.id)\(a.isActive ? "" : "  [background: its pages can stop answering]")"] +
-                (a.pages ?? []).map { "    \(pageLabel(Candidate(conn: c, app: a, page: $0)))\($0.inUse ? "  [another inspector uses it]" : "")" }
+                ["  \(a.name) \(a.bundleID) \(a.id)\(a.isActive ? "" : " [background: may stop responding]")"] +
+                (a.pages ?? []).map { "    \(pageLabel(Candidate(conn: c, app: a, page: $0)))\($0.inUse ? " [inspector attached]" : "")" }
             }
         }.joined(separator: "\n"))
     case "eval":
@@ -462,16 +463,16 @@ func webInspectorTool(_ args: [String: Any]) throws -> [String: Any] {
         return try onPage { s, _ in
             let lines = try s.collect(domain: "Console", args, timeout: timeout) { m, p in
                 guard m == "Console.messageAdded", let msg = p.dict("message") else { return nil }
-                return "[\(msg["level"] ?? "log")] \(msg["text"] ?? "")\(msg.str("url").map { "  (\(redactURL($0)):\(msg["line"] ?? 0))" } ?? "")"
+                return "\(msg["level"] ?? "log"): \(msg["text"] ?? "")\(msg.str("url").map { " (\(redactURL($0)):\(msg["line"] ?? 0))" } ?? "")"
             }
-            return lines.isEmpty ? "(no console message)" : lines.joined(separator: "\n")
+            return lines.isEmpty ? "No messages." : lines.joined(separator: "\n")
         }
     case "network":
         let wantHeaders = args.bool("headers") ?? false, wantBodies = args.bool("bodies") ?? false
         return try onPage { s, _ in
             let lock = NSLock(); var urls: [String: String] = [:], bodyIDs: [String] = []
             func hdrs(_ mark: String, _ h: [String: Any]?) -> String {
-                wantHeaders ? (h?.keys.sorted().map { "\n    \(mark) \($0): \(redactHeader($0, h![$0]!))" }.joined() ?? "") : ""
+                wantHeaders ? (h?.keys.sorted().map { "\n  \(mark) \($0): \(redactHeader($0, h![$0]!))" }.joined() ?? "") : ""
             }
             var lines = try s.collect(domain: "Network", args, timeout: timeout) { method, p in
                 let rid = p.str("requestId") ?? ""
@@ -488,7 +489,7 @@ func webInspectorTool(_ args: [String: Any]) throws -> [String: Any] {
                 case "Network.responseReceived":
                     let r = p.dict("response") ?? [:]
                     if wantBodies, ["XHR", "Fetch"].contains(p.str("type") ?? "") { lock.withLock { bodyIDs.append(rid) } }
-                    return "← \(r["status"] ?? "") \(redactURL(r["url"])) [\(r["mimeType"] ?? ""), \(r["source"] ?? "?")]\(hdrs("<", r.dict("headers")))"
+                    return "← \(r["status"] ?? "") \(redactURL(r["url"])) [\(r["mimeType"] ?? ""),\(r["source"] ?? "?")]\(hdrs("<", r.dict("headers")))"
                 case "Network.loadingFailed": return "✗ \(p["errorText"] ?? "") \(redactURL(lock.withLock { urls[rid] ?? rid }))"
                 default: return nil
                 }
@@ -497,9 +498,9 @@ func webInspectorTool(_ args: [String: Any]) throws -> [String: Any] {
             for id in ids {
                 guard let r = try? s.command("Network.getResponseBody", ["requestId": id], timeout: 5), let body = r.str("body") else { continue }
                 let shown = r.bool("base64Encoded") == true ? "<base64, \(body.count) characters>" : String(body.prefix(500)).replacingOccurrences(of: "\n", with: " ")
-                lines.append("body \(redactURL(known[id] ?? id))\n    \(shown)")
+                lines.append("body \(redactURL(known[id] ?? id))\n  \(shown)")
             }
-            return lines.isEmpty ? "(no request)" : lines.joined(separator: "\n")
+            return lines.isEmpty ? "No requests." : lines.joined(separator: "\n")
         }
     case "cookies":
         let filter = args.str("name")?.lowercased(), wantValues = args.bool("values") ?? false
