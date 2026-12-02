@@ -1,50 +1,31 @@
 // Included at capture scope by operation.inc and by the Foundation-only policy test.
-// One monotonic start-admission interval covers all hosts and both native stages.
 struct MacCUSwiftUICaptureSchedule {
-    double started;
-    unsigned hosts = 0;
+    double started; unsigned hosts = 0;
     void capture(NSMutableDictionary *host, double (^clock)(void), BOOL (^cancelled)(void),
                  NSString *(^renderPreflight)(void), void (^render)(void), void (^graph)(void)) {
         NSMutableDictionary *rendering = host[@"rendering"];
         auto refusal = [&]() -> NSString * {
-            if (cancelled()) return @"cancelled";
-            if (clock() - started >= 2) return @"shared start budget expired";
-            return nil;
+            return cancelled() ? @"cancelled" : (clock() - started >= 2 ? @"shared start budget expired" : nil);
         };
-        NSString *denied = ++hosts > 8 ? @"aggregate host budget" : refusal();
-        if (denied) {
-            host[@"graphStatus"] = @"overbudget"; host[@"reason"] = denied;
-            rendering[@"status"] = @"overbudget"; rendering[@"reason"] = denied;
-            return;
+        if (NSString *d = ++hosts > 8 ? @"aggregate host budget" : refusal()) {
+            host[@"graphStatus"] = rendering[@"status"] = @"overbudget";
+            host[@"reason"] = rendering[@"reason"] = d; return;
         }
-        auto graphStage = [&]() {
+        auto run = [&](NSMutableDictionary *d, NSString *sk, NSString *bk, NSString *ik, NSString *dk,
+                       NSString *err, NSString *(^pre)(void), void (^work)(void)) {
             NSString *reason = refusal();
-            if (reason) { host[@"graphStatus"] = @"overbudget"; host[@"reason"] = reason; return; }
-            double begin = clock(); host[@"graphCallBegan"] = @YES;
-            @try { graph(); }
-            @catch (NSException *exception) {
-                host[@"graphStatus"] = @"error"; host[@"reason"] = @"SwiftUI graph exception";
-                [host removeObjectForKey:@"graphBase64"];
-            } @finally { host[@"graphInterval"] = @[@(begin), @(clock())]; }
-        };
-        auto renderStage = [&]() {
-            NSString *reason = refusal();
-            @try { if (!reason) reason = renderPreflight(); }
-            @catch (NSException *exception) {
-                rendering[@"status"] = @"error"; rendering[@"reason"] = @"SwiftUI rendering preflight exception";
-                return;
+            if (!reason && pre) {
+                @try { reason = pre(); }
+                @catch (NSException *) { d[sk] = @"error"; d[@"reason"] = @"SwiftUI rendering preflight exception"; return; }
+                if (!reason) reason = refusal();
             }
-            // Preflight may itself consume time or observe cancellation.
-            if (!reason) reason = refusal();
-            if (reason) { rendering[@"status"] = @"overbudget"; rendering[@"reason"] = reason; return; }
-            double begin = clock(); rendering[@"callBegan"] = @YES;
-            @try { render(); }
-            @catch (NSException *exception) {
-                rendering[@"status"] = @"error"; rendering[@"reason"] = @"SwiftUI rendering exception";
-                [rendering removeObjectForKey:@"data"];
-            } @finally { rendering[@"interval"] = @[@(begin), @(clock())]; }
+            if (reason) { d[sk] = @"overbudget"; d[@"reason"] = reason; return; }
+            double begin = clock(); d[bk] = @YES;
+            @try { work(); }
+            @catch (NSException *) { d[sk] = @"error"; d[@"reason"] = err; [d removeObjectForKey:dk]; }
+            @finally { d[ik] = @[@(begin), @(clock())]; }
         };
-        renderStage();
-        graphStage();
+        run(rendering, @"status", @"callBegan", @"interval", @"data", @"SwiftUI rendering exception", renderPreflight, render);
+        run(host, @"graphStatus", @"graphCallBegan", @"graphInterval", @"graphBase64", @"SwiftUI graph exception", nil, graph);
     }
 };

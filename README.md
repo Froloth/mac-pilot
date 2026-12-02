@@ -27,8 +27,8 @@ Installing the Plugin alone does not register mac-cu MCP. Follow [installation a
 
 | Package | Version | Scope |
 | --- | --- | --- |
-| [Mac Computer Use](mac-computer-use/skills/mac-computer-use/SKILL.md) | 1.38.0 | Mac apps, browsers, web views, native simulator screen controls, physical device XCTest UI automation / input and sensor timeline replay |
-| [Simulator Pilot](simulator-pilot/skills/simulator-pilot/SKILL.md) | 1.10.1 | Simulator app launch, logs, test data and change verification |
+| [Mac Computer Use](mac-computer-use/skills/mac-computer-use/SKILL.md) | 1.39.0 | Mac apps, browsers, web views, native simulator screen controls, physical device XCTest UI automation / input and sensor timeline replay |
+| [Simulator Pilot](simulator-pilot/skills/simulator-pilot/SKILL.md) | 1.10.2 | Simulator app launch, logs, test data and change verification |
 
 `mac-computer-use`: Operate Mac apps, browser pages, iOS web views, and physical iPhones, iPads and Apple Watch with the mac-cu MCP server. Use for desktop UI tasks without a better API or CLI, web view inspection, XCTest UI automation, input and screenshots on connected iPhones, iPads or paired Apple Watch, or mac-cu setup, modes and simulator preparation. Route iOS Simulator app launch, logs, test data and change verification through simulator-pilot.
 

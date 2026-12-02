@@ -3,104 +3,58 @@ import CoreGraphics
 @_weakLinked import CoreDevice
 @_weakLinked import CoreDeviceUtilities
 
-// In-process CoreDevice calls for one allowed physical device: screenshots, lock state and display information
-// without a devicectl subprocess, over the CoreDevice tunnel that USB and network connections both use.
-// Nothing here touches a CoreDevice declaration before PhysicalDeviceLink.inProcessCheck() has passed; the registry
-// hands out sessions only after it. The CoreDevice-facing part is behind PhysicalDevicePort so the session's rules
-// (tunnel assertion, cached implementations, teardown) are checked offline with fakes.
+// In-process CoreDevice calls for one allowed physical device (only reached after PhysicalDeviceLink.inProcessCheck passes).
 
-// MARK: - Runtime ABI facts (used by PhysicalDeviceLink.inProcessCheck)
-
-/// True when this executable's own weak imports from CoreDevice and CoreDeviceUtilities were bound at launch. A copy
-/// whose framework load paths point nowhere, or a Mac without Xcode, has them unbound even if the framework can be
-/// opened later by path; calling through them would jump to null.
 func coreDeviceImagesBound() -> Bool {
     if #_hasSymbol(DeviceManager.self), #_hasSymbol(RemoteDevice.self), #_hasSymbol(CaptureScreenshotCapability.self),
        #_hasSymbol(LockStateCapability.self), #_hasSymbol(DisplayInfoCapability.self), #_hasSymbol(LockState.self),
        #_hasSymbol(DisplayInfo.self), #_hasSymbol(UsageAssertionRequirements.self), #_hasSymbol(AssertableDeviceState.self),
        #_hasSymbol(Capability.self), #_hasSymbol(DeviceUsageAssertion.self),
-       #_hasSymbol(CaptureScreenshotOutput.self), #_hasSymbol(ScreenshotImageFormat.self) {
-        return true
-    }
+       #_hasSymbol(CaptureScreenshotOutput.self), #_hasSymbol(ScreenshotImageFormat.self) { return true }
     return false
 }
-
-/// Resolved through the framework's own witness table at run time, so a stub that names the wrong ProtocolType is
-/// caught before a generic call writes its result into a buffer of the wrong size.
 @inline(never) @_optimize(none)
 private func runtimeProtocolType<A: DeviceCapability>(_: A.Type) -> Any.Type { A.ProtocolType.self }
-
-/// nil when the framework's ProtocolTypes are the existentials the stubs declare; otherwise what differs.
 func coreDeviceProtocolTypeMismatch() -> String? {
-    let pairs: [(String, Any.Type, Any.Type)] = [
-        ("CaptureScreenshotCapability", runtimeProtocolType(CaptureScreenshotCapability.self), (any CaptureScreenshotProtocol).self),
-        ("LockStateCapability", runtimeProtocolType(LockStateCapability.self), (any LockStateProtocol).self),
-        ("DisplayInfoCapability", runtimeProtocolType(DisplayInfoCapability.self), (any DisplayInfoProtocol).self),
-    ]
-    for (name, runtime, declared) in pairs where runtime != declared {
-        return "\(name).ProtocolType is \(runtime), the stub declares \(declared)"
-    }
-    return nil
+    [("CaptureScreenshotCapability", runtimeProtocolType(CaptureScreenshotCapability.self), (any CaptureScreenshotProtocol).self as Any.Type),
+     ("LockStateCapability", runtimeProtocolType(LockStateCapability.self), (any LockStateProtocol).self),
+     ("DisplayInfoCapability", runtimeProtocolType(DisplayInfoCapability.self), (any DisplayInfoProtocol).self)]
+        .first { $0.1 != $0.2 }.map { "\($0.0).ProtocolType is \($0.1), the stub declares \($0.2)" }
 }
 
-// MARK: - Session contract
-
 enum PhysicalSessionError: Error, CustomStringConvertible, Equatable {
-    case inProcessUnavailable(String)
-    case notFound
-    case notConnected(String)
-    /// CoreDevice 25003: another screenshot is being captured on the device. Returns at once; retry later.
-    case busy
-    case timedOut(String)
-    case failed(String)
-    case closed
-
+    case inProcessUnavailable(String), notFound, notConnected(String), busy, timedOut(String), failed(String), closed
     var description: String {
         switch self {
-        case .inProcessUnavailable(let reason): return "In-process CoreDevice is unavailable: \(reason)"
+        case .inProcessUnavailable(let r): return "In-process CoreDevice is unavailable: \(r)"
         case .notFound: return "CoreDevice does not know this device; connect it and retry."
-        case .notConnected(let detail): return "Device not connected: \(detail)"
+        case .notConnected(let d): return "Device not connected: \(d)"
         case .busy: return "A screenshot capture is already in progress on the device."
-        case .timedOut(let what): return "The device did not answer \(what) in time."
-        case .failed(let detail): return detail
+        case .timedOut(let w): return "The device did not answer \(w) in time."
+        case .failed(let d): return d
         case .closed: return "The device session has ended."
         }
     }
 }
 
 struct PhysicalDisplayState: Equatable {
-    var portraitPoints: CGSize?
-    var portraitPixels: CGSize?
-    var nativePixels: CGSize?
-    var watchPointsWithoutOrientation: CGSize?
-    var anyOrientationPoints: CGSize?
-
+    var portraitPoints: CGSize?, portraitPixels: CGSize?, nativePixels: CGSize?
+    var watchPointsWithoutOrientation: CGSize?, anyOrientationPoints: CGSize?
     static func primary(pixels: CGSize, scale: CGFloat, rotation: String?, orientation: String?) -> Self {
         guard pixels.width > 0, pixels.height > 0 else { return Self() }
-        var state = Self(nativePixels: pixels)
-        guard scale.isFinite, scale > 0 else { return state }
-        let rotated = (rotation == "rot90" || rotation == "rot270") && pixels.height > pixels.width
-        state.anyOrientationPoints = rotated
-            ? CGSize(width: pixels.height / scale, height: pixels.width / scale)
-            : CGSize(width: pixels.width / scale, height: pixels.height / scale)
-        guard rotation == "rot0", pixels.height > pixels.width else { return state }
-        let points = CGSize(width: pixels.width / scale, height: pixels.height / scale)
-        if orientation == "portrait" {
-            state.portraitPoints = points
-            state.portraitPixels = pixels
-        } else if orientation == nil {
-            state.watchPointsWithoutOrientation = points
-        }
-        return state
+        var s = Self(nativePixels: pixels)
+        guard scale.isFinite, scale > 0 else { return s }
+        let rot = (rotation == "rot90" || rotation == "rot270") && pixels.height > pixels.width
+        s.anyOrientationPoints = CGSize(width: (rot ? pixels.height : pixels.width) / scale, height: (rot ? pixels.width : pixels.height) / scale)
+        guard rotation == "rot0", pixels.height > pixels.width else { return s }
+        let pts = CGSize(width: pixels.width / scale, height: pixels.height / scale)
+        if orientation == "portrait" { (s.portraitPoints, s.portraitPixels) = (pts, pixels) }
+        else if orientation == nil { s.watchPointsWithoutOrientation = pts }
+        return s
     }
-
-    func points(for device: PhysicalDeviceInfo) -> CGSize? {
-        if device.isIPad { return anyOrientationPoints }
-        return portraitPoints ?? (device.isAppleWatch ? watchPointsWithoutOrientation : nil)
-    }
+    func points(for d: PhysicalDeviceInfo) -> CGSize? { d.isIPad ? anyOrientationPoints : (portraitPoints ?? (d.isAppleWatch ? watchPointsWithoutOrientation : nil)) }
 }
 
-/// One device as PhysicalDeviceSession needs it. The implementations returned are fetched once per session.
 protocol PhysicalRemote: AnyObject {
     func supports(_ feature: String) -> Bool
     func acquireAssertion(reason: String) async throws -> PhysicalAssertion
@@ -108,16 +62,8 @@ protocol PhysicalRemote: AnyObject {
     func lockReader() async throws -> () async throws -> Bool
     func displayReader() async throws -> () async throws -> PhysicalDisplayState
 }
-
-protocol PhysicalAssertion: AnyObject {
-    func release()
-    /// Called once if CoreDevice ends the assertion itself (tunnel gone).
-    func onInvalidated(_ body: @escaping (String) -> Void)
-}
-
-protocol PhysicalDevicePort: AnyObject {
-    func remote(_ id: UUID) -> PhysicalRemote?
-}
+protocol PhysicalAssertion: AnyObject { func release(); func onInvalidated(_ body: @escaping (String) -> Void) }
+protocol PhysicalDevicePort: AnyObject { func remote(_ id: UUID) -> PhysicalRemote? }
 
 enum PhysicalFeature {
     static let screenshot = "com.apple.coredevice.feature.capturescreenshot"
@@ -127,361 +73,196 @@ enum PhysicalFeature {
     static let button = "com.apple.coredevice.feature.remote.hid.button"
 }
 
-/// Runs body with a deadline; CoreDevice calls have none of their own. On timeout the call is abandoned (its task is
-/// cancelled, which CoreDevice may ignore) and timedOut is thrown.
 func physicalDeadline<T>(_ seconds: Double, _ what: String, _ body: @escaping () async throws -> T) async throws -> T {
     let once = PhysicalOnce()
-    return try await withCheckedThrowingContinuation { continuation in
+    return try await withCheckedThrowingContinuation { cont in
         let work = Task {
-            do { let value = try await body(); if once.claim() { continuation.resume(returning: value) } }
-            catch { if once.claim() { continuation.resume(throwing: error) } }
+            do { let v = try await body(); if once.claim() { cont.resume(returning: v) } }
+            catch { if once.claim() { cont.resume(throwing: error) } }
         }
         DispatchQueue.global().asyncAfter(deadline: .now() + seconds) {
-            if once.claim() { work.cancel(); continuation.resume(throwing: PhysicalSessionError.timedOut(what)) }
+            if once.claim() { work.cancel(); cont.resume(throwing: PhysicalSessionError.timedOut(what)) }
         }
     }
 }
-
-/// Calls async work from a synchronous caller that is not on the Swift concurrency pool (tool queue, state readers).
 func physicalBlocking<T>(_ seconds: Double, _ what: String, _ body: @escaping () async throws -> T) throws -> T {
-    let done = DispatchSemaphore(value: 0)
-    let box = PhysicalBox<Result<T, Error>>()
-    Task {
-        do { box.value = .success(try await physicalDeadline(seconds, what, body)) } catch { box.value = .failure(error) }
-        done.signal()
-    }
-    guard done.wait(timeout: .now() + seconds + 2) == .success, let result = box.value else { throw PhysicalSessionError.timedOut(what) }
-    return try result.get()
+    let done = DispatchSemaphore(value: 0), box = PhysicalBox<Result<T, Error>>()
+    Task { do { box.value = .success(try await physicalDeadline(seconds, what, body)) } catch { box.value = .failure(error) }; done.signal() }
+    guard done.wait(timeout: .now() + seconds + 2) == .success, let res = box.value else { throw PhysicalSessionError.timedOut(what) }
+    return try res.get()
 }
-
 final class PhysicalOnce: @unchecked Sendable {
     private let lock = NSLock(); private var done = false
-    func claim() -> Bool { lock.lock(); defer { lock.unlock() }; if done { return false }; done = true; return true }
+    func claim() -> Bool { lock.withLock { defer { done = true }; return !done } }
 }
 final class PhysicalBox<T>: @unchecked Sendable {
     private let lock = NSLock(); private var stored: T?
-    var value: T? { get { lock.lock(); defer { lock.unlock() }; return stored } set { lock.lock(); stored = newValue; lock.unlock() } }
+    var value: T? { get { lock.withLock { stored } } set { lock.withLock { stored = newValue } } }
 }
 
-func physicalIsCaptureBusy(_ error: Error) -> Bool {
-    if let session = error as? PhysicalSessionError { return session == .busy }
-    return (error as NSError).code == 25003 || String(describing: error).contains("25003")
-}
+// MARK: - Session and registry
 
-// MARK: - Session
-
-/// One allowed device. Holds the remote, the usage assertion when one was needed to raise the tunnel, and the
-/// screenshot / lock-state / display-info implementations (fetched once, dropped on failure or disconnect). The
-/// screenshot is one still frame per call; nothing here repeats requests.
-/// Methods may be called from any task; overlapping captures run concurrently.
 final class PhysicalDeviceSession {
     let id: UUID
-    private let port: PhysicalDevicePort
-    private let transport: () -> String?
-    private let clock: () -> TimeInterval
-    /// Waits this long for the device to appear in CoreDevice's list and for its features after the tunnel rises.
-    var appearWait: TimeInterval = 3
-    var featureWait: TimeInterval = 10
-    var assertionWait: TimeInterval = 30
-    var callWait: TimeInterval = 8
-
+    private let port: PhysicalDevicePort, transport: () -> String?, clock: () -> TimeInterval
+    var appearWait: TimeInterval = 3, featureWait: TimeInterval = 10, assertionWait: TimeInterval = 30, callWait: TimeInterval = 8
     private let lock = NSLock()
-    private var assertion: PhysicalAssertion?
-    private var acquiring: Task<Void, Error>?
-    private var capturer: (() async throws -> CGImage)?
-    private var lockRead: (() async throws -> Bool)?
-    private var display: (() async throws -> PhysicalDisplayState)?
-    private var fetching: [AnyKeyPath: Task<Any, Error>] = [:]
-    private var isClosed = false
-    private(set) var assertionsAcquired = 0
-    private(set) var assertionsReleased = 0
-    private(set) var implementationFetches = 0
+    private var assertion: PhysicalAssertion?, acquiring: Task<Void, Error>?
+    private var impls: [String: Any] = [:], fetching: [String: Task<Any, Error>] = [:], isClosed = false
     private(set) var invalidations = 0
-
-    init(id: UUID, port: PhysicalDevicePort, transport: @escaping () -> String?,
-         clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
-        self.id = id
-        self.port = port
-        self.transport = transport
-        self.clock = clock
+    init(id: UUID, port: PhysicalDevicePort, transport: @escaping () -> String?, clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
+        (self.id, self.port, self.transport, self.clock) = (id, port, transport, clock)
     }
+    var closed: Bool { lock.withLock { isClosed } }
+    var holdsAssertion: Bool { lock.withLock { assertion != nil } }
+    var holdsImplementations: Bool { lock.withLock { !impls.isEmpty } }
 
-    var closed: Bool { lock.lock(); defer { lock.unlock() }; return isClosed }
-    var holdsAssertion: Bool { lock.lock(); defer { lock.unlock() }; return assertion != nil }
-    var holdsImplementations: Bool { lock.lock(); defer { lock.unlock() }; return capturer != nil || lockRead != nil || display != nil }
-
-    private func locked<T>(_ body: () throws -> T) rethrows -> T { lock.lock(); defer { lock.unlock() }; return try body() }
-
-    /// The remote with the feature available. A network device (or any device whose features are missing) first gets
-    /// a usage assertion, which raises the CoreDevice tunnel; the session keeps it until close or invalidation.
+    private func waitUntil(_ limit: TimeInterval, stepMs: UInt64, _ ready: () -> Bool) async throws -> Bool {
+        let end = clock() + limit
+        while !ready() { guard clock() < end else { return false }; try await Task.sleep(nanoseconds: stepMs * 1_000_000) }
+        return true
+    }
     func prepared(for feature: String) async throws -> PhysicalRemote {
         guard !closed else { throw PhysicalSessionError.closed }
-        var remote = port.remote(id)
-        let appear = clock() + appearWait
-        while remote == nil, clock() < appear {
-            try await Task.sleep(nanoseconds: 100_000_000)
-            remote = port.remote(id)
-        }
+        var remote: PhysicalRemote?
+        _ = try await waitUntil(appearWait, stepMs: 100) { remote = port.remote(id); return remote != nil }
         guard let remote else { throw PhysicalSessionError.notFound }
-        let wired = transport() == "wired"
-        if (!wired || !remote.supports(feature)) && !holdsAssertion {
-            try await acquireAssertion(remote)
-        }
-        let deadline = clock() + featureWait
-        while !remote.supports(feature) {
-            guard clock() < deadline else {
-                throw PhysicalSessionError.notConnected("the device does not offer \(feature.split(separator: ".").last ?? "") yet; " +
-                    "unlock it and keep it on the same network or connected by cable, then retry")
-            }
-            try await Task.sleep(nanoseconds: 250_000_000)
+        if (transport() != "wired" || !remote.supports(feature)) && !holdsAssertion { try await acquireAssertion(remote) }
+        guard try await waitUntil(featureWait, stepMs: 250, { remote.supports(feature) }) else {
+            throw PhysicalSessionError.notConnected("the device does not offer \(feature.split(separator: ".").last ?? "") yet; unlock it and keep it on the same network or connected by cable, then retry")
         }
         guard !closed else { throw PhysicalSessionError.closed }
         return remote
     }
-
-    /// Single flight: concurrent first calls share one acquisition.
     private func acquireAssertion(_ remote: PhysicalRemote) async throws {
-        let task: Task<Void, Error> = locked {
+        let task: Task<Void, Error> = lock.withLock {
             if let acquiring { return acquiring }
-            let created = Task { [weak self] in
+            let made = Task { [weak self] in
                 guard let self else { return }
-                let held = try await physicalDeadline(self.assertionWait, "the tunnel request (usage assertion)") {
-                    try await remote.acquireAssertion(reason: "mac-cu device session")
-                }
-                let keep: Bool = self.locked {
-                    if self.isClosed { return false }
-                    self.assertion = held
-                    self.assertionsAcquired += 1
-                    return true
-                }
-                guard keep else { held.release(); self.locked { self.assertionsReleased += 1 }; throw PhysicalSessionError.closed }
+                let held = try await physicalDeadline(self.assertionWait, "the tunnel request (usage assertion)") { try await remote.acquireAssertion(reason: "mac-cu device session") }
+                guard self.lock.withLock({ guard !self.isClosed else { return false }; self.assertion = held; return true }) else { held.release(); throw PhysicalSessionError.closed }
                 held.onInvalidated { [weak self, weak held] _ in
-                    // CoreDevice ended it (tunnel gone): drop our reference without releasing it again and acquire
-                    // again on the next use.
                     guard let self else { return }
-                    self.locked {
-                        if self.assertion === held { self.assertion = nil }
-                        self.invalidations += 1
-                    }
+                    self.lock.withLock { if self.assertion === held { self.assertion = nil }; self.invalidations += 1 }
                     self.dropImplementations()
                 }
             }
-            acquiring = created
-            return created
+            acquiring = made; return made
         }
-        defer { locked { if acquiring == task { acquiring = nil } } }
+        defer { lock.withLock { if acquiring == task { acquiring = nil } } }
         try await task.value
     }
-
-    /// Cached, or fetched once for concurrent first callers.
-    private func implementation<T>(_ path: ReferenceWritableKeyPath<PhysicalDeviceSession, T?>, feature: String,
-                                   fetch: @escaping (PhysicalRemote) async throws -> T) async throws -> T {
-        let task: Task<Any, Error> = try locked {
+    private func invoke<T>(_ feature: String, _ what: String, fetch: @escaping (PhysicalRemote) async throws -> () async throws -> T) async throws -> T {
+        let task: Task<Any, Error> = try lock.withLock {
             if isClosed { throw PhysicalSessionError.closed }
-            if let cached = self[keyPath: path] { return Task { cached } }
-            if let running = fetching[path] { return running }
+            if let cached = impls[feature] { return Task { cached } }
+            if let running = fetching[feature] { return running }
             let made = Task<Any, Error> { [self] in
-                let remote = try await prepared(for: feature)
-                let value = try await physicalDeadline(callWait, "the implementation request") { try await fetch(remote) }
-                locked { implementationFetches += 1 }
-                return value
+                let r = try await prepared(for: feature)
+                return try await physicalDeadline(callWait, "the implementation request") { try await fetch(r) }
             }
-            fetching[path] = made
-            return made
+            fetching[feature] = made; return made
         }
+        let call: () async throws -> T
         do {
-            let value = try await task.value as! T
-            locked {
-                // Kept unless the session dropped its implementations (or closed) while this fetch ran.
-                if fetching[path] == task { fetching[path] = nil; if !isClosed { self[keyPath: path] = value } }
-            }
-            return value
-        } catch {
-            locked { if fetching[path] == task { fetching[path] = nil } }
-            throw error
+            call = try await task.value as! () async throws -> T
+            lock.withLock { if fetching[feature] == task { fetching[feature] = nil; if !isClosed { impls[feature] = call } } }
+        } catch { lock.withLock { if fetching[feature] == task { fetching[feature] = nil } }; throw error }
+        do { return try await physicalDeadline(callWait, what, call) } catch {
+            let busy = (error as? PhysicalSessionError).map { $0 == .busy } ?? ((error as NSError).code == 25003 || String(describing: error).contains("25003"))
+            if busy { throw PhysicalSessionError.busy }
+            if case PhysicalSessionError.closed = error { throw error }
+            dropImplementations()
+            throw error is PhysicalSessionError ? error : PhysicalSessionError.failed(String(String(describing: error).prefix(300)))
         }
     }
-
-    /// Forgets the implementations (kept assertion is unaffected); the next call fetches them again.
-    func dropImplementations() {
-        locked { capturer = nil; lockRead = nil; display = nil; fetching.removeAll() }
-    }
-
-    private func failed(_ error: Error) -> Error {
-        if physicalIsCaptureBusy(error) { return PhysicalSessionError.busy }
-        if case PhysicalSessionError.closed = error { return error }
-        dropImplementations()
-        if error is PhysicalSessionError { return error }
-        return PhysicalSessionError.failed(String(String(describing: error).prefix(300)))
-    }
-
-    func capture() async throws -> CGImage {
-        let call = try await implementation(\.capturer, feature: PhysicalFeature.screenshot) { try await $0.screenshotCapturer() }
-        do { return try await physicalDeadline(callWait, "the screenshot request", call) } catch { throw failed(error) }
-    }
-
-    /// True while the device requires a passcode.
-    func lockState() async throws -> Bool {
-        let call = try await implementation(\.lockRead, feature: PhysicalFeature.lockState) { try await $0.lockReader() }
-        do { return try await physicalDeadline(callWait, "the lock state request", call) } catch { throw failed(error) }
-    }
-
-    func displayInfo() async throws -> PhysicalDisplayState {
-        let reader = try await implementation(\.display, feature: PhysicalFeature.displayInfo) { try await $0.displayReader() }
-        do { return try await physicalDeadline(callWait, "the display request", reader) } catch { throw failed(error) }
-    }
-
-    /// Ends the session: implementations dropped, the assertion released exactly once. Idempotent.
+    func dropImplementations() { lock.withLock { impls.removeAll(); fetching.removeAll() } }
+    func capture() async throws -> CGImage { try await invoke(PhysicalFeature.screenshot, "the screenshot request") { try await $0.screenshotCapturer() } }
+    func lockState() async throws -> Bool { try await invoke(PhysicalFeature.lockState, "the lock state request") { try await $0.lockReader() } }
+    func displayInfo() async throws -> PhysicalDisplayState { try await invoke(PhysicalFeature.displayInfo, "the display request") { try await $0.displayReader() } }
     func close() {
-        let held: PhysicalAssertion? = locked {
-            guard !isClosed else { return nil }
-            isClosed = true
-            defer { assertion = nil }
-            return assertion
-        }
-        dropImplementations()
-        if let held { held.release(); locked { assertionsReleased += 1 } }
+        let held: PhysicalAssertion? = lock.withLock { guard !isClosed else { return nil }; isClosed = true; defer { assertion = nil }; return assertion }
+        dropImplementations(); held?.release()
     }
 }
 
-// MARK: - Registry
-
-/// Sessions of allowed devices. One session per device, reused across calls; ended by release, by allowing another
-/// device, or after idleClose without use.
 final class PhysicalDeviceSessions {
-    private let available: () -> InProcessCoreDevice
-    private let makePort: () -> PhysicalDevicePort
-    private let clock: () -> TimeInterval
+    private let available: () -> InProcessCoreDevice, makePort: () -> PhysicalDevicePort, clock: () -> TimeInterval
     var idleClose: TimeInterval = 120
     private let lock = NSLock()
-    private var port: PhysicalDevicePort?
-    private var entries: [UUID: (session: PhysicalDeviceSession, lastUse: TimeInterval)] = [:]
-    private var transports: [UUID: String] = [:]
-    private var sweeper: DispatchSourceTimer?
-
-    init(available: @escaping () -> InProcessCoreDevice, makePort: @escaping () -> PhysicalDevicePort,
-         clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
-        self.available = available
-        self.makePort = makePort
-        self.clock = clock
+    private var port: PhysicalDevicePort?, sweeper: DispatchSourceTimer?
+    private var entries: [UUID: (session: PhysicalDeviceSession, lastUse: TimeInterval)] = [:], transports: [UUID: String] = [:]
+    init(available: @escaping () -> InProcessCoreDevice, makePort: @escaping () -> PhysicalDevicePort, clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
+        (self.available, self.makePort, self.clock) = (available, makePort, clock)
     }
+    func noteTransport(_ id: UUID, _ transport: String?) { lock.withLock { transports[id] = transport } }
+    var count: Int { lock.withLock { entries.count } }
+    var unavailableReason: String? { if case .unavailable(let r) = available() { return r }; return nil }
 
-    /// The transport the inventory reported last ("wired", "localNetwork", …).
-    func noteTransport(_ id: UUID, _ transport: String?) {
-        lock.lock(); transports[id] = transport; lock.unlock()
-    }
-
-    /// Why the in-process path is off, or nil when it is on.
-    var unavailableReason: String? {
-        if case .unavailable(let reason) = available() { return reason }
-        return nil
-    }
-
-    /// The device's session, or nil when the in-process path is off for this process.
     func session(_ id: UUID) -> PhysicalDeviceSession? {
         guard case .available = available() else { return nil }
-        lock.lock(); defer { lock.unlock() }
-        let now = clock()
-        if let entry = entries[id], !entry.session.closed {
-            entries[id]?.lastUse = now
-            return entry.session
+        return lock.withLock {
+            let now = clock()
+            if let e = entries[id], !e.session.closed { entries[id]?.lastUse = now; return e.session }
+            let port = self.port ?? makePort(); self.port = port
+            let made = PhysicalDeviceSession(id: id, port: port, transport: { [weak self] in self?.lock.withLock { self?.transports[id] } }, clock: clock)
+            entries[id] = (made, now)
+            if sweeper == nil {
+                let t = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+                t.schedule(deadline: .now() + 30, repeating: 30); t.setEventHandler { [weak self] in self?.sweep() }
+                sweeper = t; t.resume()
+            }
+            return made
         }
-        let port = self.port ?? makePort()
-        self.port = port
-        let made = PhysicalDeviceSession(id: id, port: port, transport: { [weak self] in
-            guard let self else { return nil }
-            self.lock.lock(); defer { self.lock.unlock() }
-            return self.transports[id]
-        }, clock: clock)
-        entries[id] = (made, now)
-        startSweeper()
-        return made
     }
-
-    /// Ends one device's session, or every session.
-    func end(_ id: UUID?) {
-        lock.lock()
-        let ending = entries.filter { id == nil || $0.key == id }
-        for key in ending.keys { entries[key] = nil }
-        lock.unlock()
-        for entry in ending.values { entry.session.close() }
+    private func remove(where matches: (UUID, TimeInterval) -> Bool) {
+        let closing: [PhysicalDeviceSession] = lock.withLock {
+            entries.compactMap { matches($0.key, $0.value.lastUse) ? $0.key : nil }.compactMap { entries.removeValue(forKey: $0)?.session }
+        }
+        closing.forEach { $0.close() }
     }
-
-    /// Closes sessions unused for idleClose. Called by the sweeper; public for checks.
-    func sweep() {
-        lock.lock()
-        let now = clock()
-        let idle = entries.filter { now - $0.value.lastUse >= idleClose }
-        for key in idle.keys { entries[key] = nil }
-        lock.unlock()
-        for entry in idle.values { entry.session.close() }
-    }
-
-    var count: Int { lock.lock(); defer { lock.unlock() }; return entries.count }
-
-    private func startSweeper() {
-        guard sweeper == nil else { return }
-        let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
-        timer.schedule(deadline: .now() + 30, repeating: 30)
-        timer.setEventHandler { [weak self] in self?.sweep() }
-        sweeper = timer
-        timer.resume()
-    }
+    func end(_ id: UUID?) { remove { key, _ in id == nil || key == id } }
+    func sweep() { let now = clock(); remove { _, lastUse in now - lastUse >= idleClose } }
 }
 
-// MARK: - CoreDevice port (touches the stub declarations; only reached after inProcessCheck passed)
+// MARK: - CoreDevice port
 
 final class CoreDevicePort: PhysicalDevicePort {
-    func remote(_ id: UUID) -> PhysicalRemote? {
-        DeviceManager.shared.devices[id].map(CoreDeviceRemote.init)
-    }
+    func remote(_ id: UUID) -> PhysicalRemote? { DeviceManager.shared.devices[id].map(CoreDeviceRemote.init) }
 }
-
 private final class CoreDeviceRemote: PhysicalRemote {
     let device: RemoteDevice
     init(_ device: RemoteDevice) { self.device = device }
-
     func supports(_ feature: String) -> Bool { device.supportsFeature(identifiedBy: feature) }
-
-    /// Acquires a CoreDevice usage assertion with the four required device states so CoreDeviceService raises the
-    /// tunnel and keeps it up while the assertion is held.
     func acquireAssertion(reason: String) async throws -> PhysicalAssertion {
-        let requirements = UsageAssertionRequirements(deviceStates: [.developerModeEnabledIfRequired, .coreDeviceServicesLoaded,
-                                                                     .extendedDeviceInfoLoaded, .remoteServiceDiscoveryTrustedConnectivityAvailable],
-                                                      capabilities: [])
-        return CoreDeviceAssertion(try await device.acquireDeviceUsageAssertion(withReason: reason, requirements: requirements))
+        let req = UsageAssertionRequirements(
+            deviceStates: [.developerModeEnabledIfRequired, .coreDeviceServicesLoaded,
+                           .extendedDeviceInfoLoaded, .remoteServiceDiscoveryTrustedConnectivityAvailable], capabilities: [])
+        return CoreDeviceAssertion(try await device.acquireDeviceUsageAssertion(withReason: reason, requirements: req))
     }
-
     func screenshotCapturer() async throws -> () async throws -> CGImage {
-        let capture = try await device.getImplementation(for: CapabilityStaticMember<CaptureScreenshotCapability>.captureScreenshot)
-        return { try await capture.captureScreenshot(displayUniqueID: nil, format: .png).image }
+        let cap = try await device.getImplementation(for: CapabilityStaticMember<CaptureScreenshotCapability>.captureScreenshot)
+        return { try await cap.captureScreenshot(displayUniqueID: nil, format: .png).image }
     }
-
     func lockReader() async throws -> () async throws -> Bool {
         let lock = try await device.getImplementation(for: CapabilityStaticMember<LockStateCapability>.lockState)
         return { try await lock.currentLockState.isPasscodeRequired }
     }
-
     func displayReader() async throws -> () async throws -> PhysicalDisplayState {
-        let displays = try await device.getImplementation(for: CapabilityStaticMember<DisplayInfoCapability>.displayInfo)
-        return { coreDeviceDisplayState(try await displays.displayInfo) }
+        let disp = try await device.getImplementation(for: CapabilityStaticMember<DisplayInfoCapability>.displayInfo)
+        return {
+            let info = try await disp.displayInfo
+            guard let d = info.displays.first(where: { $0.primary }) else { return PhysicalDisplayState() }
+            return .primary(pixels: d.nativeSize, scale: CGFloat(d.pointScale), rotation: d.currentOrientation, orientation: info.orientation?.currentDeviceOrientation.rawValue)
+        }
     }
 }
-
-private func coreDeviceDisplayState(_ info: DisplayInfo) -> PhysicalDisplayState {
-    guard let display = info.displays.first(where: { $0.primary }) else { return PhysicalDisplayState() }
-    return .primary(pixels: display.nativeSize, scale: CGFloat(display.pointScale), rotation: display.currentOrientation,
-                    orientation: info.orientation?.currentDeviceOrientation.rawValue)
-}
-
 private final class CoreDeviceAssertion: PhysicalAssertion {
     let assertion: DeviceUsageAssertion
     init(_ assertion: DeviceUsageAssertion) { self.assertion = assertion }
     func release() { assertion.releaseAssertion() }
     func onInvalidated(_ body: @escaping (String) -> Void) {
         let once = PhysicalOnce()
-        assertion.registerInvalidationHandler(invokingOnQueue: .global(qos: .utility)) { error in
-            if once.claim() { body(error.map { String(describing: $0) } ?? "invalidated") }
-        }
+        assertion.registerInvalidationHandler(invokingOnQueue: .global(qos: .utility)) { err in if once.claim() { body(err.map { String(describing: $0) } ?? "invalidated") } }
     }
 }

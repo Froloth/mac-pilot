@@ -4,8 +4,8 @@
 #endif
     BOOL wrote = NO;
     @autoreleasepool {
-        NSData *input = (id)[(id)[[NSData alloc] initWithBase64EncodedString:@"__WIRE__" options:0] autorelease];
-        NSMutableDictionary *q = (id)[(id)[[NSJSONSerialization JSONObjectWithData:input options:NSJSONReadingMutableContainers error:NULL] mutableCopy] autorelease];
+        NSData *input = [[[NSData alloc] initWithBase64EncodedString:@"__WIRE__" options:0] autorelease];
+        NSMutableDictionary *q = [[[NSJSONSerialization JSONObjectWithData:input options:NSJSONReadingMutableContainers error:NULL] mutableCopy] autorelease];
         auto operationCancelled = []() -> BOOL { return NO; };
         auto operationEntering = []() {};
 __OPERATION__

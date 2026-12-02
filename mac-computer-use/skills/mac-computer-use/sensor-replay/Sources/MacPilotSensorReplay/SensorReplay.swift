@@ -1,6 +1,6 @@
-import Foundation
-import CoreLocation
 import AVFAudio
+import CoreLocation
+import Foundation
 import ImageIO
 
 public struct SensorReplay: Sendable {
@@ -8,23 +8,13 @@ public struct SensorReplay: Sendable {
         public let errorDescription: String?
         init(_ message: String) { errorDescription = message }
     }
-
-    public struct Vector: Decodable, Sendable {
-        public let x, y, z: Double
-    }
-    public struct Motion: Decodable, Sendable {
-        public let accelerationG, rotationRate: Vector?
-        public let steps: Int?
-    }
-    public struct Workout: Decodable, Sendable {
-        public let heartRateBPM, distanceMeters, activeEnergyKcal, cadenceSPM: Double?
-        public let phase: String?
-    }
+    public struct Vector: Decodable, Sendable { public let x, y, z: Double }
+    public struct Motion: Decodable, Sendable { public let accelerationG, rotationRate: Vector?; public let steps: Int? }
+    public struct Workout: Decodable, Sendable { public let heartRateBPM, distanceMeters, activeEnergyKcal, cadenceSPM: Double?; public let phase: String? }
     public struct Location: Decodable, Sendable {
         public let latitude, longitude: Double
         public let altitudeMeters, horizontalAccuracyMeters, verticalAccuracyMeters, speedMPS, courseDegrees: Double?
         public func location(at date: Date) -> CLLocation {
-            // CoreLocation treats a negative vertical accuracy as "no altitude": a given altitude defaults to exact.
             CLLocation(coordinate: .init(latitude: latitude, longitude: longitude), altitude: altitudeMeters ?? 0,
                        horizontalAccuracy: horizontalAccuracyMeters ?? 0,
                        verticalAccuracy: verticalAccuracyMeters ?? (altitudeMeters == nil ? -1 : 0),
@@ -32,81 +22,61 @@ public struct SensorReplay: Sendable {
         }
     }
     public struct Microphone: Decodable, Sendable {
-        public let sampleRate: Int
-        public let pcmS16LE: Data
-
+        public let sampleRate: Int, pcmS16LE: Data
         public func buffer() throws -> AVAudioPCMBuffer {
             let frames = AVAudioFrameCount(pcmS16LE.count / 2)
-            guard let format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: Double(sampleRate),
-                                             channels: 1, interleaved: false),
-                  let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames),
-                  let channel = buffer.int16ChannelData else { throw InvalidFixture("Cannot allocate microphone buffer.") }
-            buffer.frameLength = frames
-            _ = pcmS16LE.copyBytes(to: UnsafeMutableRawBufferPointer(start: channel[0], count: pcmS16LE.count))
-            return buffer
+            guard let fmt = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: Double(sampleRate), channels: 1, interleaved: false),
+                  let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: frames),
+                  let ch = buf.int16ChannelData else { throw InvalidFixture("Cannot allocate microphone buffer.") }
+            buf.frameLength = frames
+            _ = pcmS16LE.copyBytes(to: UnsafeMutableRawBufferPointer(start: ch[0], count: pcmS16LE.count))
+            return buf
         }
     }
     public struct Camera: Decodable, Sendable {
         public let imageData: Data
-
         public func image() throws -> CGImage {
-            guard let source = CGImageSourceCreateWithData(imageData as CFData, nil),
-                  let kind = CGImageSourceGetType(source) as String?, ["public.jpeg", "public.png"].contains(kind),
-                  let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-                  let width = properties[kCGImagePropertyPixelWidth] as? Int,
-                  let height = properties[kCGImagePropertyPixelHeight] as? Int,
-                  (1...8192).contains(width), (1...8192).contains(height), width * height <= 16_777_216,
-                  let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+            guard let src = CGImageSourceCreateWithData(imageData as CFData, nil),
+                  let kind = CGImageSourceGetType(src) as String?, ["public.jpeg", "public.png"].contains(kind),
+                  let p = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+                  let w = p[kCGImagePropertyPixelWidth] as? Int, let h = p[kCGImagePropertyPixelHeight] as? Int,
+                  (1...8192).contains(w), (1...8192).contains(h), w * h <= 16_777_216,
+                  let img = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
                 throw InvalidFixture("Expected a decodable PNG or JPEG frame up to 16 megapixels.")
             }
-            return image
+            return img
         }
     }
-    public enum Input: Sendable {
-        case motion(Motion), workout(Workout), location(Location), microphone(Microphone), camera(Camera)
-    }
+    public enum Input: Sendable { case motion(Motion), workout(Workout), location(Location), microphone(Microphone), camera(Camera) }
     public struct Event: Decodable, Sendable {
-        public let offsetMs: Int
-        public let input: Input
+        public let offsetMs: Int, input: Input
         private enum Key: String, CodingKey, CaseIterable { case offsetMs, motion, workout, location, microphone, camera }
-
         public init(from decoder: Decoder) throws {
-            let c = try decoder.container(keyedBy: Key.self)
-            offsetMs = try c.decode(Int.self, forKey: .offsetMs)
-            let channels = c.allKeys.filter { $0 != .offsetMs }
-            guard channels.count == 1, let key = channels.first else { throw InvalidFixture("Expected one sensor per event.") }
+            let c = try decoder.container(keyedBy: Key.self); offsetMs = try c.decode(Int.self, forKey: .offsetMs)
+            let keys = c.allKeys.filter { $0 != .offsetMs }
+            guard keys.count == 1, let key = keys.first else { throw InvalidFixture("Expected one sensor per event.") }
             switch key {
             case .motion:
-                let value = try c.decode(Motion.self, forKey: key)
-                guard value.steps != nil || value.accelerationG != nil || value.rotationRate != nil,
-                      value.steps.map({ $0 >= 0 }) ?? true else { throw InvalidFixture("Invalid motion sample.") }
-                input = .motion(value)
+                let v = try c.decode(Motion.self, forKey: key)
+                try SensorReplay.require((v.steps != nil || v.accelerationG != nil || v.rotationRate != nil) && (v.steps.map { $0 >= 0 } ?? true), "Invalid motion sample.")
+                input = .motion(v)
             case .workout:
-                let value = try c.decode(Workout.self, forKey: key)
-                let metrics = [value.heartRateBPM, value.distanceMeters, value.activeEnergyKcal, value.cadenceSPM].compactMap { $0 }
-                guard !metrics.isEmpty || value.phase != nil, metrics.allSatisfy({ $0 >= 0 }),
-                      value.phase.map(["running", "paused", "ended"].contains) ?? true else { throw InvalidFixture("Invalid workout sample.") }
-                input = .workout(value)
+                let v = try c.decode(Workout.self, forKey: key)
+                let m = [v.heartRateBPM, v.distanceMeters, v.activeEnergyKcal, v.cadenceSPM].compactMap { $0 }
+                try SensorReplay.require((!m.isEmpty || v.phase != nil) && m.allSatisfy { $0 >= 0 } && (v.phase.map(["running", "paused", "ended"].contains) ?? true), "Invalid workout sample.")
+                input = .workout(v)
             case .location:
-                let value = try c.decode(Location.self, forKey: key)
-                guard (-90...90).contains(value.latitude), (-180...180).contains(value.longitude) else {
-                    throw InvalidFixture("Invalid location coordinates.")
-                }
-                let nonNegative = [value.horizontalAccuracyMeters, value.verticalAccuracyMeters, value.speedMPS].compactMap { $0 }
-                guard nonNegative.allSatisfy({ $0.isFinite && $0 >= 0 }), value.altitudeMeters?.isFinite ?? true,
-                      value.courseDegrees.map({ (0..<360).contains($0) }) ?? true else {
-                    throw InvalidFixture("Location accuracy and speed must be zero or more; course must be 0 to under 360.")
-                }
-                input = .location(value)
+                let v = try c.decode(Location.self, forKey: key)
+                try SensorReplay.require((-90...90).contains(v.latitude) && (-180...180).contains(v.longitude), "Invalid location coordinates.")
+                let nonNeg = [v.horizontalAccuracyMeters, v.verticalAccuracyMeters, v.speedMPS].compactMap { $0 }
+                try SensorReplay.require(nonNeg.allSatisfy { $0.isFinite && $0 >= 0 } && (v.altitudeMeters?.isFinite ?? true) && (v.courseDegrees.map { (0..<360).contains($0) } ?? true),
+                                         "Location accuracy and speed must be zero or more; course must be 0 to under 360.")
+                input = .location(v)
             case .microphone:
-                let value = try c.decode(Microphone.self, forKey: key)
-                guard (8000...192000).contains(value.sampleRate), !value.pcmS16LE.isEmpty,
-                      value.pcmS16LE.count.isMultiple(of: 2) else { throw InvalidFixture("Invalid mono PCM16LE sample.") }
-                input = .microphone(value)
-            case .camera:
-                let value = try c.decode(Camera.self, forKey: key)
-                _ = try value.image()
-                input = .camera(value)
+                let v = try c.decode(Microphone.self, forKey: key)
+                try SensorReplay.require((8000...192000).contains(v.sampleRate) && !v.pcmS16LE.isEmpty && v.pcmS16LE.count.isMultiple(of: 2), "Invalid mono PCM16LE sample.")
+                input = .microphone(v)
+            case .camera: let v = try c.decode(Camera.self, forKey: key); _ = try v.image(); input = .camera(v)
             case .offsetMs: throw InvalidFixture("Missing sensor payload.")
             }
         }
@@ -114,93 +84,57 @@ public struct SensorReplay: Sendable {
 
     public static let byteLimit = 16 * 1024 * 1024
     public let events: [Event]
-    private struct Document: Decodable {
-        let version: Int
-        let events: [Event]
-    }
+    private struct Document: Decodable { let version: Int, events: [Event] }
+    private static func require(_ ok: Bool, _ msg: String) throws { if !ok { throw InvalidFixture(msg) } }
 
     public init(data: Data) throws {
-        guard data.count <= Self.byteLimit else { throw InvalidFixture("Fixture exceeds 16 MiB.") }
-        let document = try JSONDecoder().decode(Document.self, from: data)
-        guard document.version == 1, (1...100_000).contains(document.events.count) else {
-            throw InvalidFixture("Expected version 1 and 1 to 100000 events.")
-        }
-        var previous = 0
-        for event in document.events {
-            guard (previous...86_400_000).contains(event.offsetMs) else { throw InvalidFixture("Offsets must increase or stay equal within one day.") }
-            previous = event.offsetMs
-        }
-        events = document.events
+        try Self.require(data.count <= Self.byteLimit, "Fixture exceeds 16 MiB.")
+        let doc = try JSONDecoder().decode(Document.self, from: data)
+        try Self.require(doc.version == 1 && (1...100_000).contains(doc.events.count), "Expected version 1 and 1 to 100000 events.")
+        var prev = 0
+        for e in doc.events { try Self.require((prev...86_400_000).contains(e.offsetMs), "Offsets must increase or stay equal within one day."); prev = e.offsetMs }
+        events = doc.events
     }
 
-    public static func filename(id: UUID) -> String { "MacPilotReplay-" + id.uuidString + ".json" }
-
-    private static func url(id: UUID, suffix: String = "", in directory: URL? = nil) throws -> URL {
-        let base = try directory ?? FileManager.default.url(for: .documentDirectory, in: .userDomainMask, appropriateFor: nil, create: false)
-        return base.appendingPathComponent(filename(id: id) + suffix)
+    public static func filename(id: UUID) -> String { "MacPilotReplay-\(id.uuidString).json" }
+    private static func url(id: UUID, suffix: String = "", in dir: URL? = nil) throws -> URL {
+        try (dir ?? FileManager.default.url(for: .documentDirectory, in: .userDomainMask, appropriateFor: nil, create: false))
+            .appendingPathComponent(filename(id: id) + suffix)
     }
-
+    private static func isMissing(_ err: Error) -> Bool {
+        (err as? CocoaError).map { $0.code == .fileNoSuchFile || $0.code == .fileReadNoSuchFile } ?? false
+    }
     public static func load(id: UUID) throws -> Self { try load(id: id, in: nil) }
-
-    static func load(id: UUID, in directory: URL?) throws -> Self {
-        let url = try url(id: id, in: directory)
-        guard let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= byteLimit else {
-            throw InvalidFixture("Fixture exceeds 16 MiB.")
-        }
-        return try Self(data: Data(contentsOf: url))
+    static func load(id: UUID, in dir: URL?) throws -> Self {
+        let file = try url(id: id, in: dir)
+        try Self.require((try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? Int.max) <= byteLimit, "Fixture exceeds 16 MiB.")
+        return try Self(data: Data(contentsOf: file))
     }
-
-    /// Deletes a staged fixture and its markers. devicectl cannot delete files on a device, so the app must.
     public static func remove(id: UUID) throws { try remove(id: id, in: nil) }
-
-    static func remove(id: UUID, in directory: URL?) throws {
-        for suffix in ["", ".ready", ".claim"] {
-            do { try FileManager.default.removeItem(at: url(id: id, suffix: suffix, in: directory)) }
-            catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {}
-        }
+    static func remove(id: UUID, in dir: URL?) throws {
+        for s in ["", ".ready", ".claim"] { do { try FileManager.default.removeItem(at: url(id: id, suffix: s, in: dir)) } catch where isMissing(error) {} }
     }
-
-    /// Waits for one complete upload. Multiple listeners compete for each ready file. The claimed fixture is read into
-    /// memory and deleted, valid or not, so uploads do not pile up in the app's backed-up Documents folder.
-    public static func receiveNext() async throws -> (id: UUID, replay: SensorReplay) {
-        try await receiveNext(in: nil)
-    }
-
-    static func receiveNext(in customDirectory: URL?) async throws -> (id: UUID, replay: SensorReplay) {
-        let files = FileManager.default
-        let directory: URL
-        if let customDirectory {
-            try files.createDirectory(at: customDirectory, withIntermediateDirectories: true)
-            directory = customDirectory
-        } else {
-            directory = try files.url(for: .documentDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-        }
+    public static func receiveNext() async throws -> (id: UUID, replay: SensorReplay) { try await receiveNext(in: nil) }
+    static func receiveNext(in customDir: URL?) async throws -> (id: UUID, replay: SensorReplay) {
+        let fm = FileManager.default
+        let dir = try customDir ?? fm.url(for: .documentDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
         while true {
             try Task.checkCancellation()
-            let entries = try files.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
-            for marker in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+            for marker in try fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil).sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
                 let name = marker.deletingPathExtension().lastPathComponent
                 guard marker.pathExtension == "ready", name.hasPrefix("MacPilotReplay-"),
                       let id = UUID(uuidString: String(name.dropFirst("MacPilotReplay-".count).dropLast(5))),
                       marker.lastPathComponent == filename(id: id) + ".ready" else { continue }
-                let claim = directory.appendingPathComponent(filename(id: id) + ".claim")
-                do { try files.moveItem(at: marker, to: claim) }
-                catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile { continue }
-                defer { try? remove(id: id, in: directory) }
-                let replay = try load(id: id, in: directory)
-                return (id, replay)
+                do { try fm.moveItem(at: marker, to: dir.appendingPathComponent(filename(id: id) + ".claim")) } catch where isMissing(error) { continue }
+                defer { try? remove(id: id, in: dir) }
+                return (id, try load(id: id, in: dir))
             }
             try await Task.sleep(for: .milliseconds(250))
         }
     }
-
     @MainActor public func play(_ consume: (Event) throws -> Void) async throws {
-        let clock = ContinuousClock()
-        let start = clock.now
-        for event in events {
-            try await clock.sleep(until: start.advanced(by: .milliseconds(event.offsetMs)))
-            try Task.checkCancellation()
-            try consume(event)
-        }
+        let clock = ContinuousClock(), start = clock.now
+        for e in events { try await clock.sleep(until: start.advanced(by: .milliseconds(e.offsetMs))); try Task.checkCancellation(); try consume(e) }
     }
 }

@@ -14,7 +14,7 @@ for sdk_target in "iphoneos arm64-apple-ios16.0" "iphonesimulator arm64-apple-io
     swiftc -typecheck -parse-as-library -sdk "$(xcrun --sdk "$sdk" --show-sdk-path)" -target "$target" "$replay/Sources/MacPilotSensorReplay/SensorReplay.swift"
 done
 swiftc "$replay/Sources/MacPilotSensorReplay/SensorReplay.swift" "$src/SimulatorPreparation.swift" "$replay/Tools/SensorReplayStage.swift" "$replay/Tools/main.swift" -o "$out/macpilot-sensor-replay"
-swiftc -parse-as-library -DSENSOR_REPLAY_DELIVERY_SELFCHECK "$replay/Sources/MacPilotSensorReplay/SensorReplay.swift" "$src/SimulatorPreparation.swift" "$src/SimulatorCollaboration.swift" "$src/SimulatorCollaborationHost.swift" "$src/SensorReplayDelivery.swift" "$replay/Tools/SensorReplayStage.swift" mac-computer-use/tests/sensor-replay-staging-selfcheck.swift -o "$out/sensor-replay-staging"
+swiftc -parse-as-library -DSENSOR_REPLAY_DELIVERY_SELFCHECK "$replay/Sources/MacPilotSensorReplay/SensorReplay.swift" "$src/SimulatorPreparation.swift" "$src/SimulatorCollaboration.swift" "$src/SensorReplayDelivery.swift" "$replay/Tools/SensorReplayStage.swift" mac-computer-use/tests/sensor-replay-staging-selfcheck.swift -o "$out/sensor-replay-staging"
 "$out/sensor-replay-staging" "$out/macpilot-sensor-replay"
 python3 -B "$(dirname "$src")/native_build.py" -typecheck "$src"/*.swift
 python3 -B mac-computer-use/tests/simulator-ax-adapter/run.py
@@ -43,6 +43,8 @@ python3 mac-computer-use/tests/native_check_support.py --selfcheck "$out/decisio
 python3 mac-computer-use/tests/check-decision-answer.py
 swiftc -parse-as-library "$src/SimulatorPreparation.swift" mac-computer-use/tests/simulator-preparation-fixtures.swift mac-computer-use/tests/simulator-preparation-selfcheck.swift -o "$out/preparation"
 "$out/preparation"
+swiftc -parse-as-library "$src/SimulatorPreparation.swift" "$src/SimulatorMenuLauncher.swift" mac-computer-use/tests/simulator-preparation-fixtures.swift mac-computer-use/tests/simulator-menu-launcher-selfcheck.swift -o "$out/menu-launcher"
+"$out/menu-launcher"
 swiftc -parse-as-library "$src/SimulatorPreparation.swift" "$src/SimulatorPreparationWindow.swift" mac-computer-use/tests/native-selfcheck-entry.swift mac-computer-use/tests/simulator-preparation-fixtures.swift mac-computer-use/tests/simulator-preparation-window-selfcheck.swift -o "$out/preparation-window"
 python3 mac-computer-use/tests/native_check_support.py --selfcheck "$out/preparation-window" --timeout 30
 # Physical device tool, offline: fakes stand in for the device; nothing is sent to a device and no
@@ -80,7 +82,7 @@ python3 -B mac-computer-use/tests/setup-signing-selfcheck.py
 swiftc -parse-as-library "$src/SimulatorBudget.swift" mac-computer-use/tests/simulator-budget-selfcheck.swift -o "$out/simulator-budget"
 "$out/simulator-budget"
 python3 -B mac-computer-use/tests/check-sim-pilot-budget.py "$out/sim-pilot-budget"
-swiftc -parse-as-library "$src/SimulatorCollaboration.swift" "$src/SimulatorCollaborationHost.swift" mac-computer-use/tests/simulator-collaboration-selfcheck.swift -o "$out/simulator-collaboration"
+swiftc -parse-as-library "$src/SimulatorCollaboration.swift" mac-computer-use/tests/simulator-collaboration-selfcheck.swift -o "$out/simulator-collaboration"
 "$out/simulator-collaboration"
 python3 -B mac-computer-use/tests/check-sim-pilot-collaboration.py "$out/sim-pilot-collaboration"
 bash mac-computer-use/tests/check-simulator-gestures.sh

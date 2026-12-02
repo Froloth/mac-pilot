@@ -1,163 +1,127 @@
-"""Closed fixture edit protocol, durable host admission and fixed expression generation.
-
-No transport lives here: capture.supervise/run_engine own every debugger operation.
-The ledger is private, fsync/rename committed before dispatch, and locked for the
-whole operation. An interrupted reservation is NEVER resumed, even after restart.
-"""
-import base64
-import fcntl
-import hashlib
-import json
-import math
-import re
-import os
+"""Closed fixture edit protocol, durable host admission and fixed expression generation."""
+import base64, fcntl, hashlib, importlib.util, json, math, os, re, stat, sys, tempfile, time, uuid
 from pathlib import Path
-import stat
-import tempfile
-import time
-import uuid
 
 HERE = Path(__file__).resolve().parent
-MAX_OPERATIONS = 4096
-MAX_RESULTS = 256
-MAX_RETIRED_EPOCHS = 64  # Never evict: losing a fence could revive a delayed initial capture.
-MAX_NODES = 20000
-TTL = 120
-FIXTURE_EDIT_ENABLED = True  # Experimental execution only, NOT runtime qualification.
-GENERAL_APP_EDIT_QUALIFIED = False
-
+MAX_OPERATIONS, MAX_RESULTS, MAX_RETIRED_EPOCHS, MAX_NODES, TTL = 4096, 256, 64, 20000, 120
+FIXTURE_EDIT_ENABLED, GENERAL_APP_EDIT_QUALIFIED = True, False
+_KINDS = ('capture', 'edit', 'revert', 'release')
+_AUTHORITIES = ('inactive', 'active', 'revoked', 'released', 'quarantined', 'expired')
+_STATUSES = set('success noChange rejected conflict expired busy outcomeUncertain resultUnavailable '
+                'undoConflict keyCollision ownershipConflict capacityExceeded unsupported failed'.split())
+_OUTCOMES = ('notEntered', 'appliedObserved', 'enteredUnverified', 'uncertain', 'notApplicable')
+_PROOF_FIELDS = set('ownerID inspectionID targetEpoch captureID operationID requestDigest sequence entryTransitionID'.split())
+_UNDO_FIELDS = set('nodeToken property before applied revision expectedParentToken expectedWindowToken expectedClass'.split())
+_STORED_FIELDS = set(
+    'schemaVersion validationOnly status operationID requestDigest ownerID inspectionID targetEpoch captureID target '
+    'reasonCode phase mutationOutcome setterEntered before requested observed undoToken needsRefresh propertyRevision '
+    'nodeToken property postcondition authorityRevoked registryReleased remainingOwnedEntries residualState releaseProof '
+    'evidenceDirectory'.split())
+_UPPER_KEYS = ('ownerID inspectionID operationID targetEpoch replaceCaptureID captureID '
+               'nodeToken expectedParentToken expectedWindowToken undoToken').split()
+SWIFTUI_STARTUP = (
+    'closure #1 (Swift.UnsafeMutablePointer<Swift.Optional<Swift.UnsafeMutablePointer<Swift.Int8>>>) '
+    '-> Swift.Never in SwiftUI.KitRendererCommon(Swift.AnyObject.Type) -> Swift.Never',
+    'SwiftUI.runApp<τ_0_0 where τ_0_0: SwiftUI.App>(τ_0_0) -> Swift.Never', 'static SwiftUI.App.main() -> ()')
+_SYS_ALLOWED = {
+    'libsystem_kernel.dylib': set('mach_msg2_trap mach_msg_trap mach_msg2_internal mach_msg_overwrite mach_msg'.split()),
+    'CoreFoundation': set('__CFRunLoopServiceMachPort __CFRunLoopRun CFRunLoopRunSpecific _CFRunLoopRunSpecificWithOptions'.split()),
+    'GraphicsServices': {'GSEventRunModal'}, 'UIKitCore': {'UIApplicationMain', '-[UIApplication _run]'}}
 
 class BackendError(Exception):
-    def __init__(self, status, message):
-        self.status = status
-        super().__init__(message)
-
-
-def fail(status, message):
-    raise BackendError(status, message)
-
+    def __init__(self, status, message): self.status = status; super().__init__(message)
+def fail(status, message): raise BackendError(status, message)
+def _req(cond, msg, status='invalidRequest'):
+    if not cond: fail(status, msg)
+def monotonic(): return time.clock_gettime(time.CLOCK_MONOTONIC)
+def canonical(v): return json.dumps(v, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()
+def digest(v): return hashlib.sha256(canonical(v)).hexdigest()
+def is_int(v, lo, hi): return type(v) is int and lo <= v <= hi
+def is_hex64(v): return type(v) is str and len(v) == 64 and all(c in '0123456789abcdef' for c in v)
+def is_str(v, hi, lo=1): return type(v) is str and lo <= len(v.encode()) <= hi and '\0' not in v
+def _eq_all(a, b, keys): return all(a.get(k) == b[k] for k in keys)
+def is_private(info, *, directory=False, mode_mask=0o077):
+    return (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)) and info.st_uid == os.getuid() and (info.st_mode & mode_mask) == 0
+def _evict(mapping, cap=MAX_RESULTS):
+    while len(mapping) > cap: del mapping[next(iter(mapping))]
+def _clean_release_ok(c):
+    return c.get('detach') == 'success' and c.get('childrenReaped') is True and c.get('recovery', {}).get('verified') is True and not c.get('closeError')
+def load_sibling(name, filename):
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, HERE / filename)
+        mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); sys.modules[name] = mod
+    return sys.modules[name]
+def swiftui_product(): return load_sibling('mac_cu_swiftui_product', 'swiftui_product.py')
 
 def identifier(value, nullable=False):
-    if value is None and nullable:
-        return
+    if value is None and nullable: return
     try:
-        if type(value) is not str or str(uuid.UUID(value)) != value.lower():
-            raise ValueError()
-    except (ValueError, TypeError, AttributeError):
-        fail('invalidRequest', 'Expected canonical UUID')
-
+        if type(value) is not str or str(uuid.UUID(value)) != value.lower(): raise ValueError()
+    except (ValueError, TypeError, AttributeError): fail('invalidRequest', 'Expected canonical UUID')
 
 def scalar(prop, value):
-    if prop == 'hidden' and type(value) is bool:
-        return value
-    if prop == 'alpha' and type(value) in (int, float) and 0 <= value <= 1 and math.isfinite(value):
-        return float(value)  # Only 64-bit Simulator CGFloat is admitted by the engine.
-    fail('invalidRequest', 'hidden requires Bool; alpha requires a finite number in 0...1')
+    if prop == 'hidden' and type(value) is bool: return value
+    if prop == 'alpha' and type(value) in (int, float) and 0 <= value <= 1 and math.isfinite(value): return float(value)
+    fail('invalidRequest', 'Invalid property scalar')
 
+def validate_target(target, *, exact_path=False, upper_device=False):
+    _req(type(target) is dict and set(target) == {'pid', 'start', 'path', 'deviceID'}, 'Invalid target fields')
+    _req(is_int(target['pid'], 1, 2147483647), 'Invalid PID')
+    s = target['start']
+    _req(type(s) is list and len(s) == 2 and is_int(s[0], 1, 2**64 - 1) and is_int(s[1], 0, 999999), 'Invalid process start')
+    p = target['path']
+    _req(is_str(p, 4096) and p.startswith('/') and (not exact_path or os.path.realpath(p) == p), 'Invalid executable path')
+    identifier(target['deviceID'])
+    _req(not upper_device or target['deviceID'] == target['deviceID'].upper(), 'Expected canonical device UUID')
 
-def swiftui_product():
-    # Explicit sibling loading also works in the production Python -I route.
-    import importlib.util
-    import sys
-    name = 'mac_cu_swiftui_product'
-    if name not in sys.modules:
-        spec = importlib.util.spec_from_file_location(name, HERE / 'swiftui_product.py')
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        sys.modules[name] = module
-    return sys.modules[name]
-
-
-def contract(raw, validate_v1):
-    common = {'schemaVersion', 'kind', 'target', 'validationOnly', 'ownerID', 'inspectionID',
-              'targetEpoch', 'operationID', 'sequence'}
-    extras = {'capture': {'replaceCaptureID'},
-              'edit': {'captureID', 'nodeToken', 'expectedParentToken', 'expectedWindowToken',
-                       'expectedClass', 'property', 'expectedValue', 'value'},
-              'revert': {'captureID', 'undoToken'},
-              'release': {'captureID', 'reason'}}
-    if type(raw) is not dict or type(raw.get('kind')) is not str or raw['kind'] not in extras:
-        fail('invalidRequest', 'Invalid edit operation')
+def contract(raw, validate_v1=None):
+    common = set('schemaVersion kind target validationOnly ownerID inspectionID targetEpoch operationID sequence'.split())
+    extras = {'capture': {'replaceCaptureID'}, 'revert': {'captureID', 'undoToken'}, 'release': {'captureID', 'reason'},
+              'edit': set('captureID nodeToken expectedParentToken expectedWindowToken expectedClass property expectedValue value'.split())}
+    _req(type(raw) is dict and type(raw.get('kind')) is str and raw['kind'] in extras, 'Invalid edit operation')
     kind = raw['kind']
-    if set(raw) - ({'inspectionScope'} if kind == 'capture' else set()) != common | extras[kind] or type(raw['schemaVersion']) is not int or raw['schemaVersion'] != 2:
-        fail('invalidRequest', 'Invalid schema 2 fields')
-    validate_v1({'schemaVersion': 1, 'target': raw['target'], 'query': '', 'validationOnly': raw['validationOnly']})
-    if len(raw['target']['path'].encode()) > 4096 or raw['target']['start'][0] > (1 << 64) - 1:
-        fail('invalidRequest', 'Target identity exceeds fixed bounds')
-    if raw['validationOnly'] and not FIXTURE_EDIT_ENABLED:
-        fail('unavailable', 'Editable execution is limited to the validation fixture')
-    for key in ('ownerID', 'inspectionID', 'operationID'):
-        identifier(raw[key])
+    _req(set(raw) - ({'inspectionScope'} if kind == 'capture' else set()) == common | extras[kind]
+         and type(raw['schemaVersion']) is int and raw['schemaVersion'] == 2, 'Invalid schema 2 fields')
+    _req(type(raw['validationOnly']) is bool, 'Invalid validation policy'); validate_target(raw['target'])
+    _req(not raw['validationOnly'] or FIXTURE_EDIT_ENABLED, 'Fixture edit disabled', 'unavailable')
+    for k in ('ownerID', 'inspectionID', 'operationID'): identifier(raw[k])
     identifier(raw['targetEpoch'], nullable=kind == 'capture')
-    if type(raw['sequence']) is not int or not 1 <= raw['sequence'] <= MAX_OPERATIONS:
-        fail('invalidRequest', 'Sequence exceeds bounded epoch capacity')
+    _req(is_int(raw['sequence'], 1, MAX_OPERATIONS), 'Sequence exceeds capacity')
     if kind == 'capture':
         identifier(raw['replaceCaptureID'], nullable=True)
-        if (raw['targetEpoch'] is None) != (raw['replaceCaptureID'] is None):
-            fail('invalidRequest', 'Refresh requires both epoch and replaced capture')
-    else:
-        identifier(raw['captureID'])
+        _req((raw['targetEpoch'] is None) == (raw['replaceCaptureID'] is None), 'Refresh requires epoch and replaceCaptureID')
+    else: identifier(raw['captureID'])
     if kind == 'edit':
-        for key in ('nodeToken', 'expectedWindowToken'):
-            identifier(raw[key])
+        for k in ('nodeToken', 'expectedWindowToken'): identifier(raw[k])
         identifier(raw['expectedParentToken'], nullable=True)
-        if (type(raw['expectedClass']) is not str or not 1 <= len(raw['expectedClass'].encode()) <= 512
-                or '\0' in raw['expectedClass']):
-            fail('invalidRequest', 'Invalid class identity')
-        if type(raw['property']) is not str or raw['property'] not in ('hidden', 'alpha'):
-            fail('invalidRequest', 'Unsupported property')
-        scalar(raw['property'], raw['expectedValue'])
-        scalar(raw['property'], raw['value'])
-    if kind == 'revert':
-        identifier(raw['undoToken'])
-    if kind == 'release' and raw['reason'] not in ('close', 'refresh', 'expired', 'cancel', 'targetChanged'):
-        fail('invalidRequest', 'Invalid release reason')
+        _req(is_str(raw['expectedClass'], 512), 'Invalid class identity')
+        _req(type(raw['property']) is str and raw['property'] in ('hidden', 'alpha'), 'Unsupported property')
+        scalar(raw['property'], raw['expectedValue']); scalar(raw['property'], raw['value'])
+    elif kind == 'revert': identifier(raw['undoToken'])
+    elif kind == 'release': _req(raw['reason'] in ('close', 'refresh', 'expired', 'cancel', 'targetChanged'), 'Invalid release reason')
     if 'inspectionScope' in raw:
         try: swiftui_product().validate_scope(raw['inspectionScope'], raw['target']['deviceID'])
-        except ValueError as error: fail('invalidRequest', str(error))
-    normalized = dict(raw)
-    normalized['target'] = {**raw['target'], 'deviceID': raw['target']['deviceID'].upper(),
-                            'path': os.path.realpath(raw['target']['path'])}
-    for key in ('ownerID', 'inspectionID', 'operationID', 'targetEpoch', 'replaceCaptureID', 'captureID',
-                'nodeToken', 'expectedParentToken', 'expectedWindowToken', 'undoToken'):
-        if normalized.get(key) is not None:
-            normalized[key] = normalized[key].upper()
-    return normalized
-
-
-def canonical(value):
-    return json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()
-
-
-def digest(value):
-    return hashlib.sha256(canonical(value)).hexdigest()
-
+        except ValueError as e: fail('invalidRequest', str(e))
+    norm = {**raw, 'target': {**raw['target'], 'deviceID': raw['target']['deviceID'].upper(), 'path': os.path.realpath(raw['target']['path'])}}
+    for k in _UPPER_KEYS:
+        if norm.get(k) is not None: norm[k] = norm[k].upper()
+    return norm
 
 def release_proof_valid(proof):
-    fields = {'ownerID', 'inspectionID', 'targetEpoch', 'captureID', 'operationID', 'requestDigest', 'sequence', 'entryTransitionID'}
-    if type(proof) is not dict or set(proof) != fields:
-        return False
+    if type(proof) is not dict or set(proof) != _PROOF_FIELDS: return False
     try:
         identifier(proof['entryTransitionID'], nullable=True)
-        for key in fields - {'requestDigest', 'sequence', 'entryTransitionID'}:
-            identifier(proof[key])
-            if proof[key] != proof[key].upper():
-                return False
-        return (type(proof['sequence']) is int and 1 <= proof['sequence'] <= MAX_OPERATIONS
-                and type(proof['requestDigest']) is str and len(proof['requestDigest']) == 64
-                and all(c in '0123456789abcdef' for c in proof['requestDigest']))
-    except BackendError:
-        return False
-
+        for k in _PROOF_FIELDS - {'requestDigest', 'sequence', 'entryTransitionID'}:
+            identifier(proof[k])
+            if proof[k] != proof[k].upper(): return False
+        return is_int(proof['sequence'], 1, MAX_OPERATIONS) and is_hex64(proof['requestDigest'])
+    except BackendError: return False
 
 def retired_valid(retired):
-    return (type(retired) is list and len(retired) <= MAX_RETIRED_EPOCHS
-            and all(release_proof_valid(p) for p in retired)
-            and len({p['targetEpoch'] for p in retired}) == len(retired)
-            and len({p['inspectionID'] for p in retired}) == len(retired)
+    return (type(retired) is list and len(retired) <= MAX_RETIRED_EPOCHS and all(release_proof_valid(p) for p in retired)
+            and len({p['targetEpoch'] for p in retired}) == len(retired) and len({p['inspectionID'] for p in retired}) == len(retired)
             and len({p['entryTransitionID'] for p in retired if p['entryTransitionID'] is not None})
-                == sum(p['entryTransitionID'] is not None for p in retired))
-
+            == sum(p['entryTransitionID'] is not None for p in retired))
 
 def receipt(request, status, reason, outcome='notEntered'):
     return {'schemaVersion': 2, 'operationID': request['operationID'], 'requestDigest': digest(request),
@@ -165,528 +129,288 @@ def receipt(request, status, reason, outcome='notEntered'):
             'before': None, 'requested': request.get('value'), 'observed': None, 'undoToken': None,
             'setterEntered': False, 'postcondition': 'unavailable', 'needsRefresh': status != 'success', 'cleanup': {}}
 
-
 def secure_directory(path):
-    path = Path(path)
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    info = path.lstat()
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-        fail('ownershipFailed', 'Ledger directory must be owned, private and not a symlink')
+    path = Path(path); path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _req(is_private(path.lstat(), directory=True), 'Invalid ledger directory', 'ownershipFailed')
     return path
 
-
 def atomic_write(path, value):
-    """Private atomic replacement with data AND directory synchronization; no stale .new reuse."""
     fd, name = tempfile.mkstemp(prefix='.reservation-', dir=path.parent)
     try:
         os.fchmod(fd, 0o600)
-        with os.fdopen(fd, 'wb') as stream:
-            stream.write(canonical(value))
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(name, path)
-        parent = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(parent)
-        finally:
-            os.close(parent)
+        with os.fdopen(fd, 'wb') as s: s.write(canonical(value)); s.flush(); os.fsync(s.fileno())
+        os.replace(name, path); parent = os.open(path.parent, os.O_RDONLY)
+        try: os.fsync(parent)
+        finally: os.close(parent)
     finally:
-        if os.path.exists(name):
-            os.unlink(name)
-
+        if os.path.exists(name): os.unlink(name)
 
 class Ledger:
     def __init__(self, request, root=None, now=time.time):
         self.request, self.now = request, now
         self.root = secure_directory(root or Path.home() / 'Library/Application Support/mac-cu/view-edit-ledger')
-        key = digest(request['target'])
-        self.path = self.root / (key + '.json')
-        # Bound persistent target lifetimes. No automatic eviction of unresolved authority.
-        if not self.path.exists() and len(list(self.root.glob('*.json'))) >= 128:
-            fail('capacityExceeded', 'Ledger target capacity exhausted; explicit maintenance required')
+        key = digest(request['target']); self.path = self.root / (key + '.json')
+        _req(self.path.exists() or len(list(self.root.glob('*.json'))) < 128, 'Ledger target capacity exhausted', 'capacityExceeded')
         self.lock = os.open(self.root / (key + '.lock'), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         try:
-            info = os.fstat(self.lock)
-            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-                fail('ownershipFailed', 'Invalid ledger lock')
-            try:
-                fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                fail('busy', 'Target already has a host operation')
+            _req(is_private(os.fstat(self.lock)), 'Invalid ledger lock', 'ownershipFailed')
+            try: fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError: fail('busy', 'Target already has a host operation')
             self.state = self.read()
-            if self.state and any(op.get('state') == 'reserved' for op in self.state['operations'].values()):
-                # A new ID is not a retry escape after a supervisor/host crash.
-                self.state['authority'] = 'quarantined'
-        except BaseException:
-            os.close(self.lock)
-            raise
+            if self.state and any(op.get('state') == 'reserved' for op in self.state['operations'].values()): self.state['authority'] = 'quarantined'
+        except BaseException: os.close(self.lock); raise
 
     def read(self):
-        try:
-            fd = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW)
-        except FileNotFoundError:
-            return None
+        try: fd = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW)
+        except FileNotFoundError: return None
         with os.fdopen(fd, 'rb') as stream:
-            info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-                fail('ownershipFailed', 'Invalid ledger file')
+            _req(is_private(os.fstat(stream.fileno())), 'Invalid ledger file', 'ownershipFailed')
             data = stream.read(32 * 1024 * 1024 + 1)
-        if len(data) > 32 * 1024 * 1024:
-            fail('ownershipFailed', 'Ledger exceeds capacity')
+        _req(len(data) <= 32 * 1024 * 1024, 'Ledger exceeds capacity', 'ownershipFailed')
         try:
-            state = json.loads(data)
-            assert type(state['schema']) is int and state['schema'] == 2 and state['target'] == self.request['target']
-            # Older/unrecognized ledgers cannot prove retirement. Never infer release
-            # from a revoked bit or silently upgrade a target's old tombstone.
-            assert type(state['lifecycleVersion']) is int and state['lifecycleVersion'] == 1 and retired_valid(state['retired'])
-            for key in ('ownerID', 'inspectionID', 'epoch', 'captureID'):
-                identifier(state[key])
-            assert state['authority'] in ('inactive', 'active', 'revoked', 'released', 'quarantined', 'expired')
-            assert type(state['highWater']) is int and 0 <= state['highWater'] <= MAX_OPERATIONS
-            assert type(state['operations']) is dict and len(state['operations']) <= MAX_OPERATIONS
-            assert type(state['results']) is dict and len(state['results']) <= MAX_RESULTS
-            assert type(state['nodes']) is dict and len(state['nodes']) <= MAX_NODES
-            assert type(state['undo']) is dict and len(state['undo']) <= MAX_RESULTS
-            for op_id, operation in state['operations'].items():
+            s = json.loads(data)
+            assert type(s['schema']) is int and s['schema'] == 2 and s['target'] == self.request['target']
+            assert type(s['lifecycleVersion']) is int and s['lifecycleVersion'] == 1 and retired_valid(s['retired'])
+            for k in ('ownerID', 'inspectionID', 'epoch', 'captureID'): identifier(s[k])
+            assert s['authority'] in _AUTHORITIES and is_int(s['highWater'], 0, MAX_OPERATIONS)
+            for k, cap in (('operations', MAX_OPERATIONS), ('results', MAX_RESULTS), ('nodes', MAX_NODES), ('undo', MAX_RESULTS)):
+                assert type(s[k]) is dict and len(s[k]) <= cap
+            for op_id, op in s['operations'].items():
                 identifier(op_id)
-                assert type(operation) is dict and operation['state'] in ('reserved', 'finished')
-                assert operation['kind'] in ('capture', 'edit', 'revert', 'release')
-                assert type(operation['sequence']) is int and 1 <= operation['sequence'] <= state['highWater']
-                assert type(operation['digest']) is str and len(operation['digest']) == 64
-                if 'wireDigest' in operation:
-                    assert type(operation['wireDigest']) is str and len(operation['wireDigest']) == 64
-                    assert all(c in '0123456789abcdef' for c in operation['wireDigest'])
-            assert not any(p['targetEpoch'] == state['epoch'] or p['inspectionID'] == state['inspectionID'] for p in state['retired'])
-            proof = state.get('releaseProof')
-            if proof is not None:
-                assert release_proof_valid(proof)
-                assert all(proof[k] == state[v] for k, v in (('ownerID', 'ownerID'), ('inspectionID', 'inspectionID'), ('targetEpoch', 'epoch')))
-                assert proof['sequence'] == state['highWater']
-                operation = state['operations'][proof['operationID']]
-                assert {k: v for k, v in operation.items() if k != 'wireDigest'} == {
-                    'kind': 'release', 'digest': proof['requestDigest'], 'sequence': proof['sequence'], 'state': 'finished'}
-                assert proof['entryTransitionID'] == (state.get('transition') or {}).get('transitionID')
-            if state['authority'] == 'released':
-                assert proof is not None and not state['nodes'] and not state['undo']
-                assert all(v['state'] == 'finished' for v in state['operations'].values())
-                release = state['results'][proof['operationID']]
-                assert release['status'] == 'success' and release['registryReleased'] is True
-                assert release['releaseProof'] == proof and release['remainingOwnedEntries'] == 0
-                assert release['residualState'] == 'tombstone' and release['mutationOutcome'] == 'notApplicable'
-                assert release['setterEntered'] is False and release['authorityRevoked'] is True
-                assert release['cleanup']['detach'] == 'success' and release['cleanup']['childrenReaped'] is True
-                assert release['cleanup']['recovery']['verified'] is True and not release['cleanup']['closeError']
-            transition = state.get('transition')
-            assert bool(state['retired']) == (transition is not None)
-            if transition is not None:
-                assert type(transition) is dict
-                assert set(transition) == {'transitionID', 'predecessor', 'retired'}
-                identifier(transition['transitionID'])
-                assert retired_valid(transition['retired']) and release_proof_valid(transition['predecessor'])
-                assert state['retired'] == transition['retired'] + [transition['predecessor']]
-                assert not any(p['entryTransitionID'] == transition['transitionID'] for p in state['retired'])
-        except (ValueError, KeyError, TypeError, AssertionError, BackendError):
-            fail('ownershipFailed', 'Ledger is invalid; lost authority cannot be reconstructed')
-        return state
+                assert type(op) is dict and op['state'] in ('reserved', 'finished') and op['kind'] in _KINDS
+                assert is_int(op['sequence'], 1, s['highWater']) and type(op['digest']) is str and len(op['digest']) == 64
+                if 'wireDigest' in op: assert is_hex64(op['wireDigest'])
+            assert not any(p['targetEpoch'] == s['epoch'] or p['inspectionID'] == s['inspectionID'] for p in s['retired'])
+            if (proof := s.get('releaseProof')) is not None:
+                assert release_proof_valid(proof) and proof['sequence'] == s['highWater'] and _eq_all(proof, s, ('ownerID', 'inspectionID'))
+                assert proof['targetEpoch'] == s['epoch'] and proof['entryTransitionID'] == (s.get('transition') or {}).get('transitionID')
+                op = s['operations'][proof['operationID']]
+                assert {k: v for k, v in op.items() if k != 'wireDigest'} == {'kind': 'release', 'digest': proof['requestDigest'], 'sequence': proof['sequence'], 'state': 'finished'}
+            if s['authority'] == 'released':
+                assert proof is not None and not s['nodes'] and not s['undo'] and all(v['state'] == 'finished' for v in s['operations'].values())
+                rel = s['results'][proof['operationID']]
+                assert all(rel[k] == v for k, v in (('status', 'success'), ('registryReleased', True), ('releaseProof', proof),
+                    ('remainingOwnedEntries', 0), ('residualState', 'tombstone'), ('mutationOutcome', 'notApplicable'),
+                    ('setterEntered', False), ('authorityRevoked', True))) and _clean_release_ok(rel['cleanup'])
+            tr = s.get('transition'); assert bool(s['retired']) == (tr is not None)
+            if tr is not None:
+                assert type(tr) is dict and set(tr) == {'transitionID', 'predecessor', 'retired'}; identifier(tr['transitionID'])
+                assert retired_valid(tr['retired']) and release_proof_valid(tr['predecessor']) and s['retired'] == tr['retired'] + [tr['predecessor']]
+                assert not any(p['entryTransitionID'] == tr['transitionID'] for p in s['retired'])
+        except (ValueError, KeyError, TypeError, AssertionError, BackendError): fail('ownershipFailed', 'Ledger is invalid')
+        return s
 
-    def close(self):
-        os.close(self.lock)
-
-    def save(self):
-        atomic_write(self.path, self.state)
+    def close(self): os.close(self.lock)
+    def save(self): atomic_write(self.path, self.state)
 
     def new_epoch(self, retired, transition=None):
-        r = self.request
-        epoch = str(uuid.uuid4()).upper()
-        if any(p['targetEpoch'] == epoch for p in retired):
-            fail('ownershipFailed', 'Generated epoch collision')
-        return {'schema': 2, 'lifecycleVersion': 1, 'target': r['target'], 'ownerID': r['ownerID'],
-                'inspectionID': r['inspectionID'], 'epoch': epoch, 'highWater': 0,
-                'captureID': str(uuid.uuid4()).upper(), 'expiresAt': 0, 'authority': 'inactive', 'nodes': {},
-                'operations': {}, 'results': {}, 'undo': {}, 'retired': retired, 'transition': transition}
+        r, epoch = self.request, str(uuid.uuid4()).upper()
+        _req(not any(p['targetEpoch'] == epoch for p in retired), 'Epoch collision', 'ownershipFailed')
+        return {'schema': 2, 'lifecycleVersion': 1, 'target': r['target'], 'ownerID': r['ownerID'], 'inspectionID': r['inspectionID'],
+                'epoch': epoch, 'highWater': 0, 'captureID': str(uuid.uuid4()).upper(), 'expiresAt': 0, 'authority': 'inactive',
+                'nodes': {}, 'operations': {}, 'results': {}, 'undo': {}, 'retired': retired, 'transition': transition}
 
     def reserve(self):
         r, s = self.request, self.state
-        if s is not None:
-            if any(p['inspectionID'] == r['inspectionID'] or p['targetEpoch'] == r['targetEpoch'] for p in s['retired']):
-                fail('expired', 'retiredInspectionOrEpoch')
-            if s['ownerID'] != r['ownerID'] or s['inspectionID'] != r['inspectionID']:
-                if r['kind'] != 'capture' or r['targetEpoch'] is not None or r['sequence'] != 1 or r['inspectionID'] == s['inspectionID']:
-                    fail('ownershipConflict', 'Another inspection owns this target lifetime')
-                if s['authority'] != 'released' or not s.get('releaseProof'):
-                    fail('ownershipConflict', 'predecessorNotVerifiedReleased; noTargetStateRetirementUnsupported')
-                if len(s['retired']) >= MAX_RETIRED_EPOCHS:
-                    fail('capacityExceeded', 'Retired epoch capacity exhausted; no fence may be evicted')
-                transition = {'transitionID': str(uuid.uuid4()).upper(), 'predecessor': s['releaseProof'], 'retired': s['retired']}
-                if any(p['entryTransitionID'] == transition['transitionID'] for p in s['retired'] + [s['releaseProof']]):
-                    fail('ownershipFailed', 'Generated transition identity collision')
-                s = self.new_epoch(s['retired'] + [s['releaseProof']], transition)
-                self.state = s
-                # The successor reservation and predecessor fence commit together below.
-                # No wire exists before save. An interrupted reservation never resumes.
-                return self.reserve_new(s)
-            old = s['operations'].get(r['operationID'])
-            if old:
-                if old['digest'] != digest(r):
-                    fail('conflict', 'operationID digest conflict')
-                if old['state'] == 'reserved':
-                    s['authority'] = 'quarantined'
-                    self.save()
-                    return {**receipt(r, 'outcomeUncertain', 'interruptedReservation', 'uncertain'),
-                            'target': s['target'], 'ownerID': s['ownerID'], 'inspectionID': s['inspectionID'],
-                            'targetEpoch': s['epoch'], 'captureID': s['captureID']}
-                cached = dict(s['results'].get(r['operationID'], receipt(r, 'resultUnavailable', 'resultEvicted', 'uncertain')))
-                cached['replayed'] = True
-                if s['authority'] != 'active' and r['kind'] != 'release':
-                    cached.update(needsRefresh=True, undoToken=None)
-                    cached.pop('editing', None)
-                return cached
-            if r['sequence'] <= s['highWater']:
-                fail('resultUnavailable', 'Sequence is at or below high-water; never replay')
-            if r['targetEpoch'] != s['epoch']:
-                fail('expired', 'Target epoch differs')
-            if r['kind'] == 'capture':
-                if r['replaceCaptureID'] != s['captureID']:
-                    fail('conflict', 'Replacement capture differs')
-            elif r['captureID'] != s['captureID'] and not (r['kind'] == 'release' and r['captureID'] == s.get('attemptedCaptureID')):
-                fail('expired', 'Capture differs')
-            if r['kind'] in ('edit', 'revert'):
-                if s['authority'] != 'active':
-                    fail('outcomeUncertain', 'Inspection is revoked/quarantined; explicit new capture required')
-                if self.now() >= s['expiresAt'] or time.clock_gettime(time.CLOCK_MONOTONIC) >= s.get('expiresMonotonic', 0):
-                    s['authority'] = 'expired'; self.save()
-                    fail('expired', 'Capture expired')
-                if r['kind'] == 'edit':
-                    n = s['nodes'].get(r['nodeToken'])
-                    if n is None or any(n[k] != r[q] for k, q in (
-                        ('parentToken', 'expectedParentToken'), ('windowToken', 'expectedWindowToken'), ('className', 'expectedClass'))):
-                        fail('conflict', 'Token or expected graph differs from owned capture')
-                elif r['undoToken'] not in s['undo']:
-                    fail('undoConflict', 'Undo receipt is unavailable or superseded')
-        else:
-            if r['kind'] != 'capture' or r['targetEpoch'] is not None or r['sequence'] != 1:
-                fail('expired', 'No durable epoch authority; only initial capture is admitted')
-            s = self.state = self.new_epoch([])
+        if s is None:
+            _req(r['kind'] == 'capture' and r['targetEpoch'] is None and r['sequence'] == 1, 'Initial capture required', 'expired')
+            self.state = self.new_epoch([]); return self.reserve_new(self.state)
+        _req(not any(p['inspectionID'] == r['inspectionID'] or p['targetEpoch'] == r['targetEpoch'] for p in s['retired']), 'retiredInspectionOrEpoch', 'expired')
+        if s['ownerID'] != r['ownerID'] or s['inspectionID'] != r['inspectionID']:
+            _req(r['kind'] == 'capture' and r['targetEpoch'] is None and r['sequence'] == 1 and r['inspectionID'] != s['inspectionID'], 'Ownership conflict', 'ownershipConflict')
+            _req(s['authority'] == 'released' and s.get('releaseProof'), 'predecessorNotVerifiedReleased; noTargetStateRetirementUnsupported', 'ownershipConflict')
+            _req(len(s['retired']) < MAX_RETIRED_EPOCHS, 'Retired epoch capacity exhausted', 'capacityExceeded')
+            tr = {'transitionID': str(uuid.uuid4()).upper(), 'predecessor': s['releaseProof'], 'retired': s['retired']}
+            _req(not any(p['entryTransitionID'] == tr['transitionID'] for p in s['retired'] + [s['releaseProof']]), 'Transition collision', 'ownershipFailed')
+            self.state = self.new_epoch(s['retired'] + [s['releaseProof']], tr); return self.reserve_new(self.state)
+        if old := s['operations'].get(r['operationID']):
+            _req(old['digest'] == digest(r), 'operationID digest conflict', 'conflict')
+            if old['state'] == 'reserved':
+                s['authority'] = 'quarantined'; self.save()
+                return {**receipt(r, 'outcomeUncertain', 'interruptedReservation', 'uncertain'), 'target': s['target'],
+                        'ownerID': s['ownerID'], 'inspectionID': s['inspectionID'], 'targetEpoch': s['epoch'], 'captureID': s['captureID']}
+            cached = {**s['results'].get(r['operationID'], receipt(r, 'resultUnavailable', 'resultEvicted', 'uncertain')), 'replayed': True}
+            if s['authority'] != 'active' and r['kind'] != 'release': cached.update(needsRefresh=True, undoToken=None); cached.pop('editing', None)
+            return cached
+        _req(r['sequence'] > s['highWater'], 'Sequence <= high-water', 'resultUnavailable')
+        _req(r['targetEpoch'] == s['epoch'], 'Target epoch differs', 'expired')
+        if r['kind'] == 'capture': _req(r['replaceCaptureID'] == s['captureID'], 'Replacement capture differs', 'conflict')
+        else: _req(r['captureID'] == s['captureID'] or (r['kind'] == 'release' and r['captureID'] == s.get('attemptedCaptureID')), 'Capture differs', 'expired')
+        if r['kind'] in ('edit', 'revert'):
+            _req(s['authority'] == 'active', 'Inspection revoked/quarantined', 'outcomeUncertain')
+            if self.now() >= s['expiresAt'] or monotonic() >= s.get('expiresMonotonic', 0):
+                s['authority'] = 'expired'; self.save(); fail('expired', 'Capture expired')
+            if r['kind'] == 'edit':
+                n = s['nodes'].get(r['nodeToken'])
+                _req(n is not None and all(n[k] == r[q] for k, q in (
+                    ('parentToken', 'expectedParentToken'), ('windowToken', 'expectedWindowToken'), ('className', 'expectedClass'))), 'Graph mismatch', 'conflict')
+            else: _req(r['undoToken'] in s['undo'], 'Undo receipt unavailable', 'undoConflict')
         return self.reserve_new(s)
 
     def reserve_new(self, s):
         r = self.request
-        if len(s['operations']) >= MAX_OPERATIONS:
-            fail('capacityExceeded', 'Operation capacity exhausted')
+        _req(len(s['operations']) < MAX_OPERATIONS, 'Operation capacity exhausted', 'capacityExceeded')
         s.pop('releaseProof', None)
-        if r['kind'] in ('capture', 'release'):
-            s['authority'], s['nodes'], s['undo'] = 'revoked', {}, {}
+        if r['kind'] in ('capture', 'release'): s['authority'], s['nodes'], s['undo'] = 'revoked', {}, {}
         s['highWater'] = r['sequence']
         s['operations'][r['operationID']] = {'kind': r['kind'], 'digest': digest(r), 'sequence': r['sequence'], 'state': 'reserved'}
-        self.save()  # MUST precede child creation/target dispatch.
-        return None
+        self.save()
 
     def wire(self, capture_id):
         r, s = self.request, self.state
-        if r['kind'] == 'capture' and r['targetEpoch'] is None:
-            capture_id = s['captureID']
-        wire = {**r, 'targetEpoch': s['epoch'], 'requestDigest': digest(r),
-                'newCaptureID': capture_id, 'expiresAt': self.now() + TTL,
-                'replaceAttemptedCaptureID': s.get('attemptedCaptureID')}
-        if r['kind'] == 'capture' and r['targetEpoch'] is None and s.get('transition'):
-            wire['transition'] = s['transition']
+        if r['kind'] == 'capture' and r['targetEpoch'] is None: capture_id = s['captureID']
+        wire = {**r, 'targetEpoch': s['epoch'], 'requestDigest': digest(r), 'newCaptureID': capture_id,
+                'expiresAt': self.now() + TTL, 'replaceAttemptedCaptureID': s.get('attemptedCaptureID')}
         if r['kind'] == 'capture':
-            # Durable before dispatch; a later explicit refresh may retire either the
-            # old or attempted generation after a lost capture response. Never busy-reset.
-            s['attemptedCaptureID'] = capture_id
-            s['expiresMonotonic'] = time.clock_gettime(time.CLOCK_MONOTONIC) + TTL
-            self.save()
-        if r['kind'] == 'revert':
-            wire['undoReceipt'] = s['undo'][r['undoToken']]
-        if r['kind'] == 'release':
+            if r['targetEpoch'] is None and s.get('transition'): wire['transition'] = s['transition']
+            s['attemptedCaptureID'], s['expiresMonotonic'] = capture_id, monotonic() + TTL; self.save()
+        elif r['kind'] == 'revert': wire['undoReceipt'] = s['undo'][r['undoToken']]
+        elif r['kind'] == 'release':
             wire['releaseCaptureIDs'] = [v for v in (s['captureID'], s.get('attemptedCaptureID')) if v is not None]
             wire['entryTransitionID'] = (s.get('transition') or {}).get('transitionID')
         return wire
 
-    def revoke(self):
-        self.state['authority'] = 'quarantined'
-        self.state['undo'] = {}
-        self.save()
+    def revoke(self): self.state['authority'], self.state['undo'] = 'quarantined', {}; self.save()
 
     def bind_wire(self, wire):
-        """Persist the final internal wire before creating any transport child."""
-        operation = self.state['operations'][self.request['operationID']]
-        if operation['state'] != 'reserved' or 'wireDigest' in operation:
-            fail('ownershipFailed', 'Wire binding requires a fresh reservation')
-        operation['wireDigest'] = digest(wire)
-        self.save()
+        op = self.state['operations'][self.request['operationID']]
+        _req(op['state'] == 'reserved' and 'wireDigest' not in op, 'Wire binding requires a fresh reservation', 'ownershipFailed')
+        op['wireDigest'] = digest(wire); self.save()
 
     def finish(self, result):
-        r, s = self.request, self.state
-        op = r['operationID']
-        # Cleanup uncertainty invalidates authority but NEVER erases observed mutation evidence.
-        if (result.get('status') == 'success' and r['kind'] == 'capture'):
+        r, s, op = self.request, self.state, self.request['operationID']
+        if result.get('status') == 'success' and r['kind'] == 'capture':
             s['captureID'], s['expiresAt'] = result['captureID'], result['editing']['expiresAt']
-            s['nodes'] = {n['editToken']: {k: n[k] for k in ('parentToken', 'windowToken', 'className')}
-                          for n in result['editableNodes']}
-            s['authority'] = 'active'
-            s.pop('attemptedCaptureID', None)
-        elif result.get('needsRefresh') or result.get('status') not in ('success', 'noChange'):
-            s['authority'], s['undo'] = 'quarantined', {}
-        if r['kind'] == 'capture' and s['captureID'] is None:
-            # Retain the issued ID even after a lost response so explicit refresh can
-            # name the attempted generation; target busy is still never reset.
-            s['captureID'] = result.get('captureID')
+            s['nodes'] = {n['editToken']: {k: n[k] for k in ('parentToken', 'windowToken', 'className')} for n in result['editableNodes']}
+            s['authority'] = 'active'; s.pop('attemptedCaptureID', None)
+        elif result.get('needsRefresh') or result.get('status') not in ('success', 'noChange'): s['authority'], s['undo'] = 'quarantined', {}
+        if r['kind'] == 'capture' and s['captureID'] is None: s['captureID'] = result.get('captureID')
         if r['kind'] in ('edit', 'revert') and result.get('mutationOutcome') == 'appliedObserved':
             node, prop = result.get('nodeToken'), result.get('property')
-            s['undo'] = {key: u for key, u in s['undo'].items() if (u['nodeToken'], u['property']) != (node, prop)}
-            if result.get('undoReceipt') and s['authority'] == 'active':
-                s['undo'][result['undoToken']] = result['undoReceipt']
-                while len(s['undo']) > MAX_RESULTS:
-                    del s['undo'][next(iter(s['undo']))]
+            s['undo'] = {k: u for k, u in s['undo'].items() if (u['nodeToken'], u['property']) != (node, prop)}
+            if result.get('undoReceipt') and s['authority'] == 'active': s['undo'][result['undoToken']] = result['undoReceipt']; _evict(s['undo'])
         if r['kind'] == 'release':
-            s['authority'], s['nodes'], s['undo'] = 'revoked', {}, {}
-            result['authorityRevoked'] = True
-            cleanup = result.get('cleanup', {})
+            s['authority'], s['nodes'], s['undo'] = 'revoked', {}, {}; result['authorityRevoked'] = True
             proof = result.get('releaseProof')
-            if (result.get('status') == 'success' and result.get('registryReleased') is True
-                    and release_proof_valid(proof) and cleanup.get('detach') == 'success'
-                    and cleanup.get('childrenReaped') is True and cleanup.get('recovery', {}).get('verified') is True
-                    and not cleanup.get('closeError')
-                    and not any(v['state'] == 'reserved' for k, v in s['operations'].items() if k != op)):
-                s['authority'], s['releaseProof'] = 'released', proof
-                s.pop('attemptedCaptureID', None)
+            if (result.get('status') == 'success' and result.get('registryReleased') is True and release_proof_valid(proof)
+                    and _clean_release_ok(result.get('cleanup', {})) and not any(v['state'] == 'reserved' for k, v in s['operations'].items() if k != op)):
+                s['authority'], s['releaseProof'] = 'released', proof; s.pop('attemptedCaptureID', None)
         s['operations'][op]['state'] = 'finished'
-        # Capture result can be large: persist only the receipt; replay requires refresh.
-        fields = {'schemaVersion', 'validationOnly', 'status', 'operationID', 'requestDigest', 'ownerID', 'inspectionID', 'targetEpoch',
-                  'captureID', 'target', 'reasonCode', 'phase', 'mutationOutcome', 'setterEntered', 'before',
-                  'requested', 'observed', 'undoToken', 'needsRefresh', 'propertyRevision', 'nodeToken', 'property',
-                  'postcondition', 'authorityRevoked', 'registryReleased', 'remainingOwnedEntries', 'residualState', 'releaseProof', 'evidenceDirectory'}
-        stored = {k: v for k, v in result.items() if k in fields}
-        cleanup = result.get('cleanup', {})
-        recovery = cleanup.get('recovery', {})
-        stored['cleanup'] = {'detach': str(cleanup.get('detach', 'unknown'))[:512],
-                             'childrenReaped': cleanup.get('childrenReaped', False),
-                             'recovery': {'verified': recovery.get('verified', False),
-                                          'error': str(recovery.get('error', ''))[:512]},
-                             'closeError': str(cleanup.get('closeError') or '')[:512]}
-        if len(canonical(stored)) > 16384:
-            fail('capacityExceeded', 'Minimal durable receipt exceeds 16 KiB')
+        stored = {k: v for k, v in result.items() if k in _STORED_FIELDS}
+        c = result.get('cleanup', {}); rec = c.get('recovery', {})
+        stored['cleanup'] = {'detach': str(c.get('detach', 'unknown'))[:512], 'childrenReaped': c.get('childrenReaped', False),
+                             'recovery': {'verified': rec.get('verified', False), 'error': str(rec.get('error', ''))[:512]},
+                             'closeError': str(c.get('closeError') or '')[:512]}
+        _req(len(canonical(stored)) <= 16384, 'Receipt exceeds 16 KiB', 'capacityExceeded')
         if r['kind'] == 'capture' and stored.get('status') == 'success':
             stored.update(status='resultUnavailable', reasonCode='capturePayloadNotCached', needsRefresh=True)
-        s['results'][op] = stored
-        while len(s['results']) > MAX_RESULTS:
-            del s['results'][next(iter(s['results']))]
-        self.save()
-
+        s['results'][op] = stored; _evict(s['results']); self.save()
 
 def expression(wire, answer):
-    # Caller strings are data inside base64 JSON; no selector, address or executable interpolation.
-    return (HERE / 'edit.expr').read_text().replace('__OPERATION__', (HERE / 'operation.inc').read_text()).replace('__WIRE__', base64.b64encode(canonical(wire)).decode()) \
-        .replace('__ANSWER_PATH__', json.dumps(str(answer)))
-
-
-SWIFTUI_STARTUP = (
-    'closure #1 (Swift.UnsafeMutablePointer<Swift.Optional<Swift.UnsafeMutablePointer<Swift.Int8>>>) -> Swift.Never in SwiftUI.KitRendererCommon(Swift.AnyObject.Type) -> Swift.Never',
-    'SwiftUI.runApp<τ_0_0 where τ_0_0: SwiftUI.App>(τ_0_0) -> Swift.Never',
-    'static SwiftUI.App.main() -> ()',
-)
-
+    return ((HERE / 'edit.expr').read_text().replace('__OPERATION__', (HERE / 'operation.inc').read_text())
+            .replace('__WIRE__', base64.b64encode(canonical(wire)).decode()).replace('__ANSWER_PATH__', json.dumps(str(answer))))
 
 def swiftui_idle_entry(frames, executable, runtime):
-    """Measured standard startup only; symbol provenance is read without evaluation.
-
-    Bounded support: a top-level nominal App with ASCII module/type identifiers.
-    LLDB's demangled symbol binds the compiler-generated mangled suffix to the
-    actual frame PC and executable, including Swift mangling substitutions.
-    """
-    if len(frames) != 16 or not runtime or not runtime.endswith('/RuntimeRoot'):
-        return False
-    framework = runtime + '/System/Library/'
-    expected = [(n, '/usr/lib/system/libsystem_kernel.dylib') for n in
-                ('mach_msg2_trap', 'mach_msg2_internal', 'mach_msg_overwrite', 'mach_msg')]
-    expected += [(n, framework + 'Frameworks/CoreFoundation.framework/CoreFoundation') for n in
-                 ('__CFRunLoopServiceMachPort', '__CFRunLoopRun', '_CFRunLoopRunSpecificWithOptions')]
-    expected += [('GSEventRunModal', framework + 'PrivateFrameworks/GraphicsServices.framework/GraphicsServices'),
-                 ('UIApplicationMain', framework + 'PrivateFrameworks/UIKitCore.framework/UIKitCore')]
-    expected += [(n, framework + 'Frameworks/SwiftUI.framework/SwiftUI') for n in SWIFTUI_STARTUP]
-    generated = frames[12]
-    name = generated.get('function', '')
-    if not re.fullmatch(r'static [A-Za-z_][A-Za-z_0-9]{0,127}\.[A-Za-z_][A-Za-z_0-9]{0,127}\.\$main\(\) -> \(\)', name):
-        return False
-    proof = generated.get('symbol', {})
-    if (proof.get('name') != name or proof.get('module') != executable or
-            not re.fullmatch(r'\$s[A-Za-z_0-9$]{1,512}[VOC]5\$mainyyFZ', proof.get('mangled', ''))):
-        return False
-    values = [proof.get(k) for k in ('start', 'pc', 'end')]
-    if not all(type(v) is int and 0 < v < 2**64 - 1 for v in values):
-        return False
-    if not values[0] <= values[1] < values[2]:
-        return False
-    expected += [(name, executable), ('main', executable),
-                 ('start_sim', runtime + '/usr/lib/dyld_sim'), ('start', '/usr/lib/dyld')]
+    if len(frames) != 16 or not runtime or not runtime.endswith('/RuntimeRoot'): return False
+    fw = runtime + '/System/Library/'
+    expected = ([(n, '/usr/lib/system/libsystem_kernel.dylib') for n in ('mach_msg2_trap', 'mach_msg2_internal', 'mach_msg_overwrite', 'mach_msg')]
+                + [(n, fw + 'Frameworks/CoreFoundation.framework/CoreFoundation') for n in ('__CFRunLoopServiceMachPort', '__CFRunLoopRun', '_CFRunLoopRunSpecificWithOptions')]
+                + [('GSEventRunModal', fw + 'PrivateFrameworks/GraphicsServices.framework/GraphicsServices'),
+                   ('UIApplicationMain', fw + 'PrivateFrameworks/UIKitCore.framework/UIKitCore')]
+                + [(n, fw + 'Frameworks/SwiftUI.framework/SwiftUI') for n in SWIFTUI_STARTUP])
+    gen = frames[12]; name = gen.get('function', ''); proof = gen.get('symbol', {})
+    if (not re.fullmatch(r'static [A-Za-z_][A-Za-z_0-9]{0,127}\.[A-Za-z_][A-Za-z_0-9]{0,127}\.\$main\(\) -> \(\)', name)
+            or proof.get('name') != name or proof.get('module') != executable
+            or not re.fullmatch(r'\$s[A-Za-z_0-9$]{1,512}[VOC]5\$mainyyFZ', proof.get('mangled', ''))): return False
+    vals = [proof.get(k) for k in ('start', 'pc', 'end')]
+    if not all(is_int(v, 1, 2**64 - 2) for v in vals) or not vals[0] <= vals[1] < vals[2]: return False
+    expected += [(name, executable), ('main', executable), ('start_sim', runtime + '/usr/lib/dyld_sim'), ('start', '/usr/lib/dyld')]
     return [(f.get('function'), f.get('module')) for f in frames] == expected
 
-
 def safe_entry(frames, executable, runtime=None):
-    """Conservative *candidate*, not qualified for arbitrary apps. No target evaluation."""
-    if not 6 <= len(frames) <= 64:
-        return False
-    if swiftui_idle_entry(frames, executable, runtime):
-        return True
+    if not 6 <= len(frames) <= 64: return False
+    if swiftui_idle_entry(frames, executable, runtime): return True
     names = [f.get('function', '') for f in frames]
-    # Require the kernel wait -> CF run-loop -> UIKit app runner -> fixture main chain.
-    if names[0] not in ('mach_msg2_trap', 'mach_msg_trap'):
-        return False
-    required = ('__CFRunLoopServiceMachPort', '__CFRunLoopRun', 'CFRunLoopRunSpecific', 'UIApplicationMain', 'main')
-    indices = []
+    if names[0] not in ('mach_msg2_trap', 'mach_msg_trap'): return False
     aliases = {'CFRunLoopRunSpecific': ('CFRunLoopRunSpecific', '_CFRunLoopRunSpecificWithOptions')}
-    for name in required:
-        found = [i for i, n in enumerate(names) if n in aliases.get(name, (name,))]
-        if len(found) != 1:
-            return False
+    indices = []
+    for req in ('__CFRunLoopServiceMachPort', '__CFRunLoopRun', 'CFRunLoopRunSpecific', 'UIApplicationMain', 'main'):
+        found = [i for i, n in enumerate(names) if n in aliases.get(req, (req,))]
+        if len(found) != 1: return False
         indices.append(found[0])
-    if indices != sorted(indices):
-        return False
-    # UIApplicationMain owns the observed idle run loop. Its callers are startup
-    # frames, not callbacks executing above that loop. Accept only the measured
-    # fixture wrapper pair, contiguous with the same executable's main; arbitrary
-    # Swift mains or app frames elsewhere remain outside this fixture policy.
+    if indices != sorted(indices): return False
     app_runner, app_main = indices[-2:]
     startup = [(f.get('function', ''), f.get('module', '')) for f in frames[app_runner + 1:app_main + 1]]
-    c_startup = [('main', executable)]
-    swift_startup = [
-        ('static HierarchyFixture.FixtureEntry.main() -> ()', executable),
-        ('static HierarchyFixture.FixtureEntry.$main() -> ()', executable),
-        ('main', executable)]
-    if startup not in (c_startup, swift_startup):
-        return False
+    c_start = [('main', executable)]
+    swift_start = [('static HierarchyFixture.FixtureEntry.main() -> ()', executable), ('static HierarchyFixture.FixtureEntry.$main() -> ()', executable), ('main', executable)]
+    if startup not in (c_start, swift_start): return False
     loader = [(f.get('function', ''), f.get('module', '')) for f in frames[app_main + 1:]]
     host_loader = [('start', '/usr/lib/dyld')]
-    ui_path = frames[app_runner].get('module', '')
-    ui_suffix = '/System/Library/PrivateFrameworks/UIKitCore.framework/UIKitCore'
-    runtime = ui_path[:-len(ui_suffix)] if ui_path.endswith(ui_suffix) else ''
-    sim_loader = [('start_sim', runtime + '/usr/lib/dyld_sim'), *host_loader]
-    measured_sim_loader = runtime.endswith('/RuntimeRoot') and loader == sim_loader
-    if not (measured_sim_loader or startup == c_startup and loader == host_loader):
-        return False
-    allowed = {
-        'libsystem_kernel.dylib': {'mach_msg2_trap', 'mach_msg_trap', 'mach_msg2_internal', 'mach_msg_overwrite', 'mach_msg'},
-        'CoreFoundation': {'__CFRunLoopServiceMachPort', '__CFRunLoopRun', 'CFRunLoopRunSpecific', '_CFRunLoopRunSpecificWithOptions'},
-        'GraphicsServices': {'GSEventRunModal'},
-        'UIKitCore': {'UIApplicationMain', '-[UIApplication _run]'},
-    }
-    for f in frames[:app_runner + 1]:
-        path, name = f.get('module', ''), f.get('function', '')
-        if not (path.startswith('/usr/lib/') or path.startswith('/System/Library/')
-                or '/RuntimeRoot/usr/lib/' in path or '/RuntimeRoot/System/Library/' in path):
-            return False
-        if name not in allowed.get(Path(path).name, set()):
-            return False
-    return True
-
+    ui_path, ui_suf = frames[app_runner].get('module', ''), '/System/Library/PrivateFrameworks/UIKitCore.framework/UIKitCore'
+    rt = ui_path[:-len(ui_suf)] if ui_path.endswith(ui_suf) else ''
+    if not ((rt.endswith('/RuntimeRoot') and loader == [('start_sim', rt + '/usr/lib/dyld_sim'), *host_loader]) or (startup == c_start and loader == host_loader)): return False
+    return all((p.startswith(('/usr/lib/', '/System/Library/')) or '/RuntimeRoot/usr/lib/' in p or '/RuntimeRoot/System/Library/' in p)
+               and f.get('function', '') in _SYS_ALLOWED.get(Path(p).name, set()) for f in frames[:app_runner + 1] for p in (f.get('module', ''),))
 
 def validate_payload(payload, wire):
-    """Validate the actual target receipt before it may grant host authority."""
-    try:
-        return _validate_payload(payload, wire)
-    except BackendError as error:
-        if error.status == 'invalidRequest':
-            fail('invalidResponse', str(error))
+    try: return _validate_payload(payload, wire)
+    except BackendError as e:
+        if e.status == 'invalidRequest': fail('invalidResponse', str(e))
         raise
-    except (KeyError, TypeError, ValueError, OverflowError) as error:
-        fail('invalidResponse', 'Malformed target receipt: ' + str(error)[:512])
-
+    except (KeyError, TypeError, ValueError, OverflowError) as e: fail('invalidResponse', 'Malformed target receipt: ' + str(e)[:512])
 
 def _validate_payload(payload, wire):
-    if type(payload) is not dict:
-        fail('invalidResponse', 'Target receipt is not an object')
-    for key in ('operationID', 'requestDigest', 'ownerID', 'inspectionID', 'targetEpoch'):
-        if payload.get(key) != wire[key]:
-            fail('invalidResponse', 'Target receipt identity mismatch: ' + key)
-    statuses = {'success', 'noChange', 'rejected', 'conflict', 'expired', 'busy', 'outcomeUncertain',
-                'resultUnavailable', 'undoConflict', 'keyCollision', 'ownershipConflict', 'capacityExceeded', 'unsupported', 'failed'}
-    if (payload.get('status') not in statuses or type(payload.get('reasonCode')) is not str
-            or len(payload['reasonCode'].encode()) > 512):
-        fail('invalidResponse', 'Invalid target status/reason')
-    if type(payload.get('setterEntered')) is not bool or type(payload.get('needsRefresh')) is not bool:
-        fail('invalidResponse', 'Target receipt flags are invalid')
-    if payload.get('mutationOutcome') not in ('notEntered', 'appliedObserved', 'enteredUnverified', 'uncertain', 'notApplicable'):
-        fail('invalidResponse', 'Target outcome is invalid')
+    req = lambda cond, msg: _req(cond, msg, 'invalidResponse')
+    req(type(payload) is dict, 'Receipt not an object')
+    for k in ('operationID', 'requestDigest', 'ownerID', 'inspectionID', 'targetEpoch'): req(payload.get(k) == wire[k], 'Identity mismatch: ' + k)
+    req(payload.get('status') in _STATUSES and type(payload.get('reasonCode')) is str and len(payload['reasonCode'].encode()) <= 512, 'Invalid status/reason')
+    req(type(payload.get('setterEntered')) is bool and type(payload.get('needsRefresh')) is bool, 'Invalid receipt flags')
+    req(payload.get('mutationOutcome') in _OUTCOMES, 'Invalid outcome')
     if wire['kind'] == 'release' and payload['status'] == 'success':
         proof = payload.get('releaseProof')
-        if (not release_proof_valid(proof)
-                or any(proof[k] != wire[k] for k in ('ownerID', 'inspectionID', 'targetEpoch', 'operationID', 'requestDigest', 'sequence', 'entryTransitionID'))
-                or proof['captureID'] not in wire['releaseCaptureIDs']
-                or payload.get('registryReleased') is not True or payload.get('authorityRevoked') is not True
-                or type(payload.get('remainingOwnedEntries')) is not int or payload['remainingOwnedEntries'] != 0
-                or payload.get('residualState') != 'tombstone'
-                or payload['setterEntered'] or payload['mutationOutcome'] != 'notApplicable'):
-            fail('invalidResponse', 'Release lacks an exact target retirement receipt')
+        req(release_proof_valid(proof) and _eq_all(proof, wire, ('ownerID', 'inspectionID', 'targetEpoch', 'operationID', 'requestDigest', 'sequence', 'entryTransitionID'))
+            and proof['captureID'] in wire['releaseCaptureIDs'] and payload.get('registryReleased') is True and payload.get('authorityRevoked') is True
+            and type(payload.get('remainingOwnedEntries')) is int and payload['remainingOwnedEntries'] == 0
+            and payload.get('residualState') == 'tombstone' and not payload['setterEntered'] and payload['mutationOutcome'] == 'notApplicable', 'Invalid release receipt')
     if payload['mutationOutcome'] == 'appliedObserved':
         prop = payload.get('property')
-        if prop not in ('hidden', 'alpha') or scalar(prop, payload.get('requested')) != scalar(prop, payload.get('observed')):
-            fail('invalidResponse', 'Applied receipt lacks exact typed readback')
-        if payload.get('status') != 'success' or not payload['setterEntered']:
-            fail('invalidResponse', 'Applied outcome lacks completed setter evidence')
-        binding = wire.get('undoReceipt') if wire['kind'] == 'revert' else wire
-        if (not isinstance(binding, dict) or payload.get('nodeToken') != binding.get('nodeToken')
-                or prop != binding.get('property')
-                or scalar(prop, payload['before']) != scalar(prop, binding['applied' if wire['kind'] == 'revert' else 'expectedValue'])
-                or scalar(prop, payload['requested']) != scalar(prop, binding['before' if wire['kind'] == 'revert' else 'value'])):
-            fail('invalidResponse', 'Applied receipt differs from the reserved operation')
-        u = payload.get('undoReceipt')
-        if u is not None:
+        req(prop in ('hidden', 'alpha') and scalar(prop, payload.get('requested')) == scalar(prop, payload.get('observed')), 'Invalid readback')
+        req(payload.get('status') == 'success' and payload['setterEntered'], 'Missing setter evidence')
+        bind = wire.get('undoReceipt') if wire['kind'] == 'revert' else wire
+        req(isinstance(bind, dict) and payload.get('nodeToken') == bind.get('nodeToken') and prop == bind.get('property')
+            and scalar(prop, payload['before']) == scalar(prop, bind['applied' if wire['kind'] == 'revert' else 'expectedValue'])
+            and scalar(prop, payload['requested']) == scalar(prop, bind['before' if wire['kind'] == 'revert' else 'value']), 'Applied receipt mismatch')
+        if (u := payload.get('undoReceipt')) is not None:
             identifier(payload.get('undoToken'))
-            required = {'nodeToken', 'property', 'before', 'applied', 'revision', 'expectedParentToken', 'expectedWindowToken', 'expectedClass'}
-            if (wire['kind'] != 'edit' or type(u) is not dict or set(u) != required
-                    or any(u[k] != wire[k] for k in ('nodeToken', 'property', 'expectedParentToken', 'expectedWindowToken', 'expectedClass'))
-                    or u['revision'] != wire['sequence'] or type(u['revision']) is not int
-                    or scalar(prop, u['before']) != scalar(prop, payload['before'])
-                    or scalar(prop, u['applied']) != scalar(prop, payload['observed'])):
-                fail('invalidResponse', 'Undo receipt does not bind the applied operation')
+            req(wire['kind'] == 'edit' and type(u) is dict and set(u) == _UNDO_FIELDS
+                and _eq_all(u, wire, ('nodeToken', 'property', 'expectedParentToken', 'expectedWindowToken', 'expectedClass'))
+                and u['revision'] == wire['sequence'] and type(u['revision']) is int
+                and scalar(prop, u['before']) == scalar(prop, payload['before']) and scalar(prop, u['applied']) == scalar(prop, payload['observed']), 'Invalid undo receipt')
     if wire['kind'] == 'capture' and payload.get('status') == 'success':
-        nodes = payload.get('editableNodes')
-        editing = payload.get('editing')
-        if (type(nodes) is not list or not 0 < len(nodes) <= MAX_NODES or type(editing) is not dict
-                or payload.get('captureID') != wire['newCaptureID'] or editing.get('registryState') != 'active'
-                or editing.get('expiresAt') != wire['expiresAt']
-                or type(payload.get('captureTime')) is not str or not 1 <= len(payload['captureTime']) <= 64
-                or any(editing.get(k) != wire[k] for k in ('ownerID', 'inspectionID', 'targetEpoch'))):
-            fail('invalidResponse', 'Malformed owned editable capture')
+        nodes, ed = payload.get('editableNodes'), payload.get('editing')
+        req(type(nodes) is list and 0 < len(nodes) <= MAX_NODES and type(ed) is dict and payload.get('captureID') == wire['newCaptureID']
+            and ed.get('registryState') == 'active' and ed.get('expiresAt') == wire['expiresAt']
+            and type(payload.get('captureTime')) is str and 1 <= len(payload['captureTime']) <= 64 and _eq_all(ed, wire, ('ownerID', 'inspectionID', 'targetEpoch')), 'Invalid capture')
         by_id = {}
         for n in nodes:
-            if type(n) is not dict:
-                fail('invalidResponse', 'Malformed editable node')
-            identifier(n.get('editToken'))
-            if (n['editToken'] in by_id or n.get('id') != n['editToken']
-                    or type(n.get('className')) is not str or not 1 <= len(n['className'].encode()) <= 512
-                    or type(n.get('siblingIndex')) is not int or not 0 <= n['siblingIndex'] <= MAX_NODES):
-                fail('invalidResponse', 'Duplicate token or invalid class')
-            by_id[n['editToken']] = n
-            scalar('hidden', n.get('hidden')); scalar('alpha', n.get('alpha'))
+            req(type(n) is dict, 'Invalid node'); identifier(n.get('editToken'))
+            req(n['editToken'] not in by_id and n.get('id') == n['editToken'] and is_str(n.get('className'), 512) and is_int(n.get('siblingIndex'), 0, MAX_NODES), 'Invalid node fields')
+            by_id[n['editToken']] = n; scalar('hidden', n.get('hidden')); scalar('alpha', n.get('alpha'))
         for n in nodes:
-            if n.get('windowToken') not in by_id or (n.get('parentToken') is not None and n['parentToken'] not in by_id):
-                fail('invalidResponse', 'Missing graph token')
-            seen = set(); current = n
-            while current.get('parentToken') is not None:
-                token = current['parentToken']
-                if token in seen or len(seen) >= 512:
-                    fail('invalidResponse', 'Cyclic/deep editable graph')
-                seen.add(token); current = by_id[token]
-            if current['editToken'] != n['windowToken']:
-                fail('invalidResponse', 'Window ancestry mismatch')
+            req(n.get('windowToken') in by_id and (n.get('parentToken') is None or n['parentToken'] in by_id), 'Missing graph token')
+            seen, cur = set(), n
+            while cur.get('parentToken') is not None:
+                tok = cur['parentToken']; req(tok not in seen and len(seen) < 512, 'Cyclic/deep graph'); seen.add(tok); cur = by_id[tok]
+            req(cur['editToken'] == n['windowToken'], 'Window ancestry mismatch')
         if 'hierarchy' in payload:
-            joins = payload.get('textureJoins')
-            texture = payload.get('textureCapture')
-            if (type(payload['hierarchy']) is not dict or type(joins) is not dict or len(joins) != len(nodes)
-                    or type(texture) is not dict or texture.get('sameOperationIdentity') is not True):
-                fail('invalidResponse', 'Texture result lacks same-operation identity')
+            joins, tex = payload.get('textureJoins'), payload.get('textureCapture')
+            req(type(payload['hierarchy']) is dict and type(joins) is dict and len(joins) == len(nodes)
+                and type(tex) is dict and tex.get('sameOperationIdentity') is True, 'Invalid texture')
             joined = set()
-            for address, binding in joins.items():
-                if (type(address) is not str or not address.startswith('0x') or len(address) > 32
-                        or type(binding) is not dict or set(binding) != {'nodeToken', 'className', 'parentAddress'}
-                        or binding['nodeToken'] not in by_id or binding['nodeToken'] in joined):
-                    fail('invalidResponse', 'Malformed or ambiguous texture identity join')
-                joined.add(binding['nodeToken'])
-                node = by_id[binding['nodeToken']]
-                parent = joins.get(binding['parentAddress']) if binding['parentAddress'] is not None else None
-                if (binding['className'] != node['className']
-                        or (parent.get('nodeToken') if isinstance(parent, dict) else None) != node['parentToken']):
-                    fail('invalidResponse', 'Texture class/parent differs from registry capture')
+            for addr, b in joins.items():
+                req(type(addr) is str and addr.startswith('0x') and len(addr) <= 32 and type(b) is dict and set(b) == {'nodeToken', 'className', 'parentAddress'}
+                    and b['nodeToken'] in by_id and b['nodeToken'] not in joined, 'Invalid texture join')
+                joined.add(b['nodeToken']); node = by_id[b['nodeToken']]
+                par = joins.get(b['parentAddress']) if b['parentAddress'] is not None else None
+                req(b['className'] == node['className'] and (par.get('nodeToken') if isinstance(par, dict) else None) == node['parentToken'], 'Texture join mismatch')
     return payload

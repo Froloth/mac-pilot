@@ -1,90 +1,66 @@
 import AppKit
 
-/// Root updates this from authoritative boot/device/presentation evidence. Object pointers are never identity.
-/// Locks never enter handleQueue, main, or the AX executor. Revocation is asynchronous.
+/// Root updates this from authoritative boot/device/presentation evidence. Locks never enter main or the AX executor.
 final class SimulatorAXHostLifecycle {
     static let shared = SimulatorAXHostLifecycle()
     private let lock = NSLock()
-    private var scopes: [String: SimulatorAXScope] = [:]
-    private var captures: [String: SimulatorAXScope] = [:]
-    private var budgets: [String: SimulatorAXBudget] = [:]
+    private var scopes: [String: SimulatorAXScope] = [:], captures: [String: SimulatorAXScope] = [:], budgets: [String: SimulatorAXBudget] = [:]
     func update(deviceID: String, bootIdentity: String?, presentation: String, generation: UInt64, runtime: String?, qualifiedAXPDisplay: UInt32? = nil) {
-        lock.lock()
-        budgets.removeValue(forKey: deviceID)?.cancel()
-        if let bootIdentity, !bootIdentity.isEmpty, let runtime, !runtime.isEmpty, !deviceID.isEmpty, !presentation.isEmpty {
-            scopes[deviceID] = SimulatorAXScope(deviceID: deviceID, deviceLifetime: bootIdentity, presentation: presentation, generation: generation, runtime: runtime, qualifiedAXPDisplay: qualifiedAXPDisplay)
-        } else { scopes.removeValue(forKey: deviceID) }
-        let revoked = takeCaptures(deviceID)
-        lock.unlock()
-        revoke(revoked)
+        let ok = [deviceID, bootIdentity ?? "", presentation, runtime ?? ""].allSatisfy { !$0.isEmpty }
+        transition(deviceID, scope: .some(ok ? SimulatorAXScope(deviceID: deviceID, deviceLifetime: bootIdentity!, presentation: presentation, generation: generation, runtime: runtime!, qualifiedAXPDisplay: qualifiedAXPDisplay) : nil))
     }
-    /// Call on screen/rotation/reconnect/input/close; update with a new generation before another refresh.
-    func invalidate(deviceID: String) {
-        lock.lock(); scopes.removeValue(forKey: deviceID); budgets.removeValue(forKey: deviceID)?.cancel(); let revoked = takeCaptures(deviceID); lock.unlock(); revoke(revoked)
-    }
-    func cancelPendingReads(deviceID: String) {
-        lock.lock(); budgets.removeValue(forKey: deviceID)?.cancel(); let revoked = takeCaptures(deviceID); lock.unlock(); revoke(revoked)
-    }
+    func invalidate(deviceID: String) { transition(deviceID, scope: .some(nil)) }
+    func cancelPendingReads(deviceID: String) { transition(deviceID) }
+    func begin(deviceID: String, budget: SimulatorAXBudget, revokingCaptures: Bool = false) { transition(deviceID, budget: budget, revokeCaptures: revokingCaptures) }
     func current(deviceID: String) throws -> SimulatorAXScope {
-        lock.lock(); defer { lock.unlock() }
-        guard let scope = scopes[deviceID] else { throw ToolError("AX device boot/runtime/presentation identity unavailable; refresh requires authoritative lifecycle update") }; return scope
-    }
-    func begin(deviceID: String, budget: SimulatorAXBudget, revokingCaptures: Bool = false) {
-        lock.lock(); budgets.removeValue(forKey: deviceID)?.cancel(); budgets[deviceID] = budget
-        let revoked = revokingCaptures ? takeCaptures(deviceID) : []
-        lock.unlock(); revoke(revoked)
-    }
-    // Called while locked; capture registries are host routing metadata, never guest identity.
-    private func takeCaptures(_ deviceID: String) -> [String] {
-        let ids = captures.filter { $0.value.deviceID == deviceID }.map(\.key)
-        for id in ids { captures.removeValue(forKey: id) }; return ids
+        try lock.withLock {
+            guard let s = scopes[deviceID] else { throw ToolError("AX device boot/runtime/presentation identity unavailable; refresh requires authoritative lifecycle update") }
+            return s
+        }
     }
     func retainRouting(_ snapshot: SimulatorAXSnapshot, budget: SimulatorAXBudget? = nil) throws {
-        lock.lock(); defer { lock.unlock() }
-        guard scopes[snapshot.scope.deviceID] == snapshot.scope, budget?.cancelled != true, budget.map({ DispatchTime.now() < $0.deadline }) ?? true else {
-            revoke([snapshot.captureID]); throw SimulatorAXFailure.targetChanged
+        try lock.withLock {
+            guard scopes[snapshot.scope.deviceID] == snapshot.scope, budget?.cancelled != true, budget?.expired != true else {
+                revoke([snapshot.captureID]); throw SimulatorAXFailure.targetChanged
+            }
+            _ = takeCaptures(snapshot.scope.deviceID); captures[snapshot.captureID] = snapshot.scope
         }
-        _ = takeCaptures(snapshot.scope.deviceID)
-        captures[snapshot.captureID] = snapshot.scope
     }
     func scopeForCapture(_ captureID: String) throws -> SimulatorAXScope {
-        lock.lock(); defer { lock.unlock() }
-        guard let scope = captures[captureID] else { throw SimulatorAXFailure.staleCapture }; return scope
+        try lock.withLock { guard let s = captures[captureID] else { throw SimulatorAXFailure.staleCapture }; return s }
     }
-    private func revoke(_ ids: [String]) {
-        SimulatorAXExecutor.queue.async { for id in ids { simulatorAXInvalidate(id) } }
+    private func transition(_ id: String, scope: SimulatorAXScope?? = nil, budget: SimulatorAXBudget? = nil, revokeCaptures: Bool = true) {
+        let revoked: [String] = lock.withLock {
+            budgets.removeValue(forKey: id)?.cancel(); if let budget { budgets[id] = budget }; if let scope { scopes[id] = scope }
+            return revokeCaptures ? takeCaptures(id) : []
+        }
+        revoke(revoked)
     }
+    private func takeCaptures(_ deviceID: String) -> [String] {
+        let ids = captures.filter { $0.value.deviceID == deviceID }.map(\.key); ids.forEach { captures.removeValue(forKey: $0) }; return ids
+    }
+    private func revoke(_ ids: [String]) { if !ids.isEmpty { SimulatorAXExecutor.queue.async { ids.forEach(simulatorAXInvalidate) } } }
 }
 
 func simulatorAXHostSnapshot(_ device: NSObject, deviceID: String, screen: ActiveScreen?) throws -> [String: Any] {
     guard !Thread.isMainThread else { throw ToolError("AX reads require background command dispatch") }
     let store = SimulatorAXHostLifecycle.shared, budget = SimulatorAXBudget()
     store.begin(deviceID: deviceID, budget: budget, revokingCaptures: true)
-    let scope = try store.current(deviceID: deviceID)
-    let snapshot = try simulatorAXSnapshot(device, screen: screen, scope: scope, currentScope: { try store.current(deviceID: deviceID) }, budget: budget)
-    try store.retainRouting(snapshot, budget: budget)
-    return snapshot.dictionary
+    let snap = try simulatorAXSnapshot(device, screen: screen, scope: try store.current(deviceID: deviceID), currentScope: { try store.current(deviceID: deviceID) }, budget: budget)
+    try store.retainRouting(snap, budget: budget); return snap.dictionary
 }
+
 func simulatorAXHostAction(_ wire: [String: Any], deviceID: String) throws -> [String: Any] {
     guard !Thread.isMainThread else { throw ToolError("AX actions require background command dispatch") }
-    let envelope = try SimulatorAXEnvelope(wire)
-    let scope = try SimulatorAXHostLifecycle.shared.current(deviceID: deviceID)
-    // A retained session also checks its own fresh scope. Never route a capture through a different selected device.
-    do {
-        guard try SimulatorAXHostLifecycle.shared.scopeForCapture(envelope.captureID) == scope else { return ["state": "targetChanged", "delivery": "notEntered"] }
-    } catch SimulatorAXFailure.staleCapture { return ["state": "staleCapture", "delivery": "notEntered"] }
-    func scalar(_ value: SimulatorAXScalar) -> SimulatorAXValue { switch value { case .string(let s): return .string(s); case .number(let n): return .number(n); case .boolean(let b): return .boolean(b) } }
-    let op: SimulatorAXOperation
-    switch envelope.operation {
-    case "press": op = .press
-    case "increment": op = .increment
-    case "decrement": op = .decrement
-    case "custom": op = .customAction(envelope.handle!)
-    case "restore": op = .restore(receipt: envelope.handle!)
-    case "setValue": op = .setValue(expected: scalar(envelope.expected!), new: scalar(envelope.value!))
+    let env = try SimulatorAXEnvelope(wire), store = SimulatorAXHostLifecycle.shared, scope = try store.current(deviceID: deviceID)
+    do { guard try store.scopeForCapture(env.captureID) == scope else { return ["state": "targetChanged", "delivery": "notEntered"] } }
+    catch SimulatorAXFailure.staleCapture { return ["state": "staleCapture", "delivery": "notEntered"] }
+    let op: SimulatorAXOperation = switch env.operation {
+    case "press": .press; case "increment": .increment; case "decrement": .decrement
+    case "custom": .customAction(env.handle!); case "restore": .restore(receipt: env.handle!)
+    case "setValue": .setValue(expected: env.expected!, new: env.value!)
     default: throw SimulatorAXWireError.invalidEnvelope
     }
-    let budget = SimulatorAXBudget()
-    SimulatorAXHostLifecycle.shared.begin(deviceID: deviceID, budget: budget)
-    return try simulatorAXAction(SimulatorAXActionRequest(captureID: envelope.captureID, nodeID: envelope.nodeID, operation: op), budget: budget).dictionary
+    let budget = SimulatorAXBudget(); store.begin(deviceID: deviceID, budget: budget)
+    return try simulatorAXAction(SimulatorAXActionRequest(captureID: env.captureID, nodeID: env.nodeID, operation: op), budget: budget).dictionary
 }

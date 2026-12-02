@@ -16,13 +16,13 @@ print(out, flush=True)
 spec = importlib.util.spec_from_file_location('support', tests.parent / 'native_check_support.py')
 support = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(support)
-inputs = [source/'SimulatorAXAdapter.h', source/'SimulatorAXAdapter.m', source/'SimulatorAccessibility.swift', source/'SimulatorAXInspection.swift', tests/'Fixture.h', tests/'Fixture.m', tests/'Stubs.swift', tests/'main.swift', Path(__file__), root/'docs/design/simulator-ax-integration.md']
+inputs = [source/'SimulatorAXAdapter.h', source/'SimulatorAXAdapter.m', source/'SimulatorAccessibility.swift', source/'SimulatorAXInspection.swift', source/'SimulatorAXUIModel.swift', tests/'Fixture.h', tests/'Fixture.m', tests/'Stubs.swift', tests/'main.swift', Path(__file__), root/'docs/design/simulator-ax-integration.md']
 (out/'source-hashes.json').write_text(json.dumps({str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in inputs}, indent=2))
 flags = ['xcrun', 'clang', '-fobjc-arc', '-fobjc-exceptions', '-fobjc-arc-exceptions', '-fblocks', '-Wall', '-Wextra', '-Werror', '-I', str(source)]
-swift = ['xcrun', 'swiftc', '-D', 'SAX_INSPECTION_TESTING', '-import-objc-header', str(tests/'Fixture.h'), '-I', str(source), str(source/'SimulatorAccessibility.swift'), str(source/'SimulatorAXInspection.swift'), str(tests/'Stubs.swift'), str(tests/'main.swift')]
+swift = ['xcrun', 'swiftc', '-D', 'SAX_INSPECTION_TESTING', '-import-objc-header', str(tests/'Fixture.h'), '-I', str(source), str(source/'SimulatorAccessibility.swift'), str(source/'SimulatorAXInspection.swift'), str(source/'SimulatorAXUIModel.swift'), str(tests/'Stubs.swift'), str(tests/'main.swift')]
 commands = [flags + ['-c', str(source/'SimulatorAXAdapter.m'), '-o', str(out/'production.o')],
             flags + ['-c', str(tests/'Fixture.m'), '-o', str(out/'fixture.o')],
-            ['xcrun', 'swiftc', '-typecheck', '-import-objc-header', str(source/'SimulatorAXAdapter.h'), str(source/'SimulatorAccessibility.swift'), str(source/'SimulatorAXInspection.swift'), str(tests/'Stubs.swift')],
+            ['xcrun', 'swiftc', '-typecheck', '-import-objc-header', str(source/'SimulatorAXAdapter.h'), str(source/'SimulatorAccessibility.swift'), str(source/'SimulatorAXInspection.swift'), str(source/'SimulatorAXUIModel.swift'), str(tests/'Stubs.swift')],
             swift + ['-typecheck'],
             swift + [str(out/'production.o'), str(out/'fixture.o'), '-framework', 'AppKit', '-o', str(out/'adapter-check')]]
 (out/'build-commands.json').write_text(json.dumps(commands, indent=2))

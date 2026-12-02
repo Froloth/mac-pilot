@@ -1,22 +1,51 @@
 import Foundation
 import CoreFoundation
 
+private let vhNodeLimit = 20_000, vhDepthLimit = 512, vhMaxEnc = 4 * 1024 * 1024, vhMaxTotEnc = 16 * 1024 * 1024, vhMaxDec = 128 * 1024 * 1024
+private let vhB64 = Set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".utf8)
+private let vhDepths: [Int: [Int]] = [0: [1, 2, 4, 8, 16], 2: [8, 16], 3: [1, 2, 4, 8], 4: [8, 16], 6: [8, 16]]
+private struct TextureRejection: Error { let reason: String }
+
+private func vhNum(_ v: Any?) -> NSNumber? { (v as? NSNumber).flatMap { CFGetTypeID($0) != CFBooleanGetTypeID() ? $0 : nil } }
+private func vhIsBool(_ v: Any?) -> Bool { (v as? NSNumber).map { CFGetTypeID($0) == CFBooleanGetTypeID() } ?? false }
+private func vhUUID(_ v: Any?) -> String? { (v as? String).flatMap { UUID(uuidString: $0) != nil ? $0 : nil } }
+private func vhInt(_ v: Any?, max: Double) -> NSNumber? { vhNum(v).flatMap { (0...max).contains($0.doubleValue) && $0.doubleValue.rounded() == $0.doubleValue ? $0 : nil } }
+private func vhFinite(_ v: Any?) -> Double? { ((v as? String).flatMap(Double.init) ?? (v as? NSNumber)?.doubleValue).flatMap { $0.isFinite ? $0 : nil } }
+private func vhNull(_ v: Any?) -> Any { v ?? NSNull() }
+
+/// Validates base64 and decodes only the PNG signature + IHDR + CRC (never full pixels).
+private func vhDecodePNG(data: String, pw: Double, ph: Double, captureID: String, nodeID: String) throws -> (asset: [String: Any], w: Int, h: Int) {
+    let bytes = data.utf8, pad = bytes.reversed().prefix { $0 == 61 }.count, tail = String(data.suffix(4))
+    guard bytes.count >= 44, bytes.count % 4 == 0, pad <= 2, bytes.dropLast(pad).allSatisfy(vhB64.contains),
+          let tailBytes = Data(base64Encoded: tail), tailBytes.base64EncodedString() == tail,
+          let hdr = Data(base64Encoded: String(data.prefix(44))), hdr.count == 33,
+          hdr.prefix(16).elementsEqual([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82]) else {
+        throw TextureRejection(reason: "Invalid base64 or PNG IHDR.")
+    }
+    func u32(_ o: Int) -> Int { hdr[o..<(o + 4)].reduce(0) { ($0 << 8) | Int($1) } }
+    let crc = hdr[12..<29].reduce(UInt32(0xffffffff)) { acc, b in
+        (0..<8).reduce(acc ^ UInt32(b)) { c, _ in (c >> 1) ^ ((c & 1) == 1 ? 0xedb88320 : 0) }
+    } ^ 0xffffffff
+    guard UInt32(u32(29)) == crc, vhDepths[Int(hdr[25])]?.contains(Int(hdr[24])) == true,
+          hdr[26] == 0, hdr[27] == 0, hdr[28] <= 1 else { throw TextureRejection(reason: "Invalid PNG IHDR fields or checksum.") }
+    let w = u32(16), h = u32(20)
+    guard (1...4096).contains(w), (1...4096).contains(h) else { throw TextureRejection(reason: "PNG dimensions exceed the texture budget.") }
+    return (["format": "png", "encoding": "base64", "data": data, "pixelWidth": w, "pixelHeight": h, "pointWidth": pw, "pointHeight": ph,
+             "sourceProperty": "snapshotImage", "descendantContent": "unknown", "captureID": captureID, "nodeID": nodeID], w, h)
+}
+
 /// Typed, bounded host scope. Equality never substitutes for a fresh native observation.
 struct SimulatorViewInspectionScope: Equatable {
-    let deviceID: String, bootIdentity: String, displayID: String, presentation: String, runtime: String
-    let generation: UInt64
+    let deviceID, bootIdentity, displayID, presentation, runtime: String, generation: UInt64
     init(_ wire: [String: Any]) throws {
-        guard Set(wire.keys) == Set(["deviceID", "bootIdentity", "displayID", "presentation", "generation", "runtime"]),
-              let n = wire["generation"] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(),
-              !String(cString: n.objCType).contains("f"), !String(cString: n.objCType).contains("d"),
+        guard Set(wire.keys) == ["deviceID", "bootIdentity", "displayID", "presentation", "generation", "runtime"],
+              let n = vhNum(wire["generation"]), !String(cString: n.objCType).contains(where: { "fd".contains($0) }),
               !n.stringValue.hasPrefix("-"), let generation = UInt64(n.stringValue) else {
             throw ToolError("Invalid inspection scope generation or fields.")
         }
-        func text(_ key: String) throws -> String {
-            guard let value = wire[key] as? String, !value.isEmpty, value.utf8.count <= 1024 else {
-                throw ToolError("Invalid inspection scope identity.")
-            }
-            return value
+        func text(_ k: String) throws -> String {
+            guard let v = wire[k] as? String, !v.isEmpty, v.utf8.count <= 1024 else { throw ToolError("Invalid inspection scope identity.") }
+            return v
         }
         deviceID = try text("deviceID"); bootIdentity = try text("bootIdentity"); displayID = try text("displayID")
         presentation = try text("presentation"); runtime = try text("runtime"); self.generation = generation
@@ -24,377 +53,235 @@ struct SimulatorViewInspectionScope: Equatable {
 }
 
 /// Converts a DebugHierarchy response, not an accessibility tree. Addresses are scoped to this capture.
-/// The caller must establish target lifetime and complete a safe detach before publishing the result.
 func simulatorViewHierarchySnapshot(groups: [String: Any], pid: Int32, captureID: String,
                                     capturedAt: String, geometry: [String: Any]? = nil) throws -> [String: Any] {
     guard pid > 0, !captureID.isEmpty, !capturedAt.isEmpty,
-          let windowGroup = groups["com.apple.UIKit.UIWindow"] as? [String: Any],
-          let windows = windowGroup["debugHierarchyObjects"] as? [Any] else {
+          let windows = (groups["com.apple.UIKit.UIWindow"] as? [String: Any])?["debugHierarchyObjects"] as? [Any] else {
         throw ToolError("View hierarchy response has no recognizable window group.")
     }
-    let geometryNodes = geometry?["nodes"] as? [String: Any] ?? [:]
-    // Validate the complete wire budget before decoding even the PNG header. ImageIO is
-    // deliberately not used here: the renderer owns pixel decoding and its allocation.
-    let maxEncoded = 4 * 1024 * 1024, maxTotalEncoded = 16 * 1024 * 1024
-    let maxDecoded = 128 * 1024 * 1024
-    var candidates: [(String, [String: Any])] = []
-    var scanned = Set<String>()
-    func scan(_ raw: Any, depth: Int) throws {
-        guard depth <= 512, scanned.count < 20_000, let object = raw as? [String: Any],
-              let id = object["objectID"] as? String, !id.isEmpty, scanned.insert(id).inserted else {
-            throw ToolError("View hierarchy response contains invalid or duplicate nodes.")
-        }
-        let images = (object["properties"] as? [[String: Any]] ?? []).filter { $0["propertyName"] as? String == "snapshotImage" }
-        guard images.count <= 1 else { throw ToolError("Duplicate snapshotImage property.") }
-        if let image = images.first { candidates.append((id, image)) }
-        if let group = object["childGroup"] {
-            guard let group = group as? [String: Any], let children = group["debugHierarchyObjects"] as? [Any] else {
-                throw ToolError("View hierarchy response contains an invalid child group.")
-            }
-            for child in children { try scan(child, depth: depth + 1) }
-        }
-    }
-    for window in windows { try scan(window, depth: 0) }
-    var totalEncoded = 0
-    var budgetsOK = candidates.count <= 64
-    for (_, property) in candidates {
-        if let value = property["propertyValue"] as? [String: Any], let data = value["imageData"] as? String {
-            let length = data.utf8.count
-            let (next, overflow) = totalEncoded.addingReportingOverflow(length)
-            if overflow || length > maxEncoded || next > maxTotalEncoded { budgetsOK = false }
-            else { totalEncoded = next }
-        }
-    }
-    var assets: [String: [String: Any]] = [:]
-    var nodeAssets: [String: String] = [:]
-    var textureReasons: [String: String] = [:]
-    var totalDecoded = 0
-    for (id, property) in candidates {
-        guard budgetsOK else { textureReasons[id] = "Texture wire budget exceeded."; continue }
-        guard property["propertyFormat"] as? String == "image", property["propertyRuntimeType"] as? String == "UIImage",
-              let status = property["fetchStatus"] as? NSNumber, CFGetTypeID(status) != CFBooleanGetTypeID(), status.doubleValue == 4,
-              let value = property["propertyValue"] as? [String: Any], let data = value["imageData"] as? String,
-              let metadata = value["metadata"] as? [String: Any],
-              let widthNumber = metadata["width"] as? NSNumber, CFGetTypeID(widthNumber) != CFBooleanGetTypeID(),
-              let heightNumber = metadata["height"] as? NSNumber, CFGetTypeID(heightNumber) != CFBooleanGetTypeID(),
-              case let pointWidth = widthNumber.doubleValue, case let pointHeight = heightNumber.doubleValue,
-              pointWidth.isFinite, pointHeight.isFinite, pointWidth > 0, pointHeight > 0 else {
-            textureReasons[id] = "Image property or point dimensions unavailable."; continue
-        }
-        let bytes = data.utf8
-        var padding = 0, valid = bytes.count >= 44 && bytes.count % 4 == 0
-        for byte in bytes {
-            if byte == 61 { padding += 1; if padding > 2 { valid = false } }
-            else if padding != 0 || !((65...90).contains(byte) || (97...122).contains(byte) || (48...57).contains(byte) || byte == 43 || byte == 47) { valid = false }
-        }
-        // Decode only the fixed-size PNG header, not the image. Check its IHDR CRC too.
-        let tail = String(data.suffix(4))
-        guard valid, let tailBytes = Data(base64Encoded: tail), tailBytes.base64EncodedString() == tail,
-              let header = Data(base64Encoded: String(data.prefix(44))), header.count == 33,
-              Array(header.prefix(8)) == [137, 80, 78, 71, 13, 10, 26, 10],
-              Array(header[8..<16]) == [0, 0, 0, 13, 73, 72, 68, 82] else {
-            textureReasons[id] = "Invalid base64 or PNG IHDR."; continue
-        }
-        func word(_ offset: Int) -> Int { header[offset..<(offset + 4)].reduce(0) { ($0 << 8) | Int($1) } }
-        var crc: UInt32 = 0xffffffff
-        for byte in header[12..<29] {
-            crc ^= UInt32(byte)
-            for _ in 0..<8 { crc = (crc >> 1) ^ ((crc & 1) == 1 ? 0xedb88320 : 0) }
-        }
-        let bitDepth = Int(header[24]), colorType = Int(header[25])
-        let validDepths: [Int: [Int]] = [0: [1, 2, 4, 8, 16], 2: [8, 16], 3: [1, 2, 4, 8], 4: [8, 16], 6: [8, 16]]
-        guard UInt32(word(29)) == (crc ^ 0xffffffff),
-              validDepths[colorType]?.contains(bitDepth) == true, header[26] == 0, header[27] == 0, header[28] <= 1 else {
-            textureReasons[id] = "Invalid PNG IHDR fields or checksum."; continue
-        }
-        let width = word(16), height = word(20)
-        guard width > 0, height > 0, width <= 4096, height <= 4096 else {
-            textureReasons[id] = "PNG dimensions exceed the texture budget."; continue
-        }
-        let (pixels, overflow1) = width.multipliedReportingOverflow(by: height)
-        let (decoded, overflow2) = pixels.multipliedReportingOverflow(by: 4)
-        let (next, overflow3) = totalDecoded.addingReportingOverflow(decoded)
-        guard !overflow1, !overflow2, !overflow3, next <= maxDecoded else {
-            textureReasons[id] = "Decoded texture budget exceeded."; continue
-        }
-        totalDecoded = next
-        let assetID = UUID().uuidString
-        assets[assetID] = ["format": "png", "encoding": "base64", "data": data,
-                           "pixelWidth": width, "pixelHeight": height, "pointWidth": pointWidth, "pointHeight": pointHeight,
-                           "sourceProperty": "snapshotImage", "descendantContent": "unknown", "captureID": captureID, "nodeID": id]
-        nodeAssets[id] = assetID
-    }
-    var ids = Set<String>()
-    var count = 0
-    func number(_ raw: Any?) -> Double? {
-        let value: Double?
-        if let string = raw as? String { value = Double(string) }
-        else if let number = raw as? NSNumber { value = number.doubleValue }
-        else { value = nil }
-        guard let value, value.isFinite else { return nil }
-        return value
-    }
+    let geomNodes = geometry?["nodes"] as? [String: Any] ?? [:]
+    var candidates: [(String, [String: Any])] = [], ids = Set<String>()
     func parse(_ raw: Any, parent: String?, order: Int, depth: Int) throws -> [String: Any] {
-        count += 1
-        guard depth <= 512, count <= 20_000, let object = raw as? [String: Any],
-              let id = object["objectID"] as? String, !id.isEmpty,
-              ids.insert(id).inserted, let name = object["className"] as? String, !name.isEmpty else {
+        guard depth <= vhDepthLimit, ids.count < vhNodeLimit, let obj = raw as? [String: Any],
+              let id = obj["objectID"] as? String, !id.isEmpty, ids.insert(id).inserted,
+              let name = obj["className"] as? String, !name.isEmpty else {
             throw ToolError("View hierarchy response contains invalid or duplicate nodes.")
         }
-        let properties = object["properties"] as? [[String: Any]] ?? []
-        func value(_ key: String) -> Any? {
-            properties.first { $0["propertyName"] as? String == key }?["propertyValue"]
-        }
-        let frame: [Double]?
-        if let rawFrame = value("frame") as? [Any], rawFrame.count == 4 {
-            let values = rawFrame.compactMap { number($0) }
-            frame = values.count == 4 ? values : nil
-        } else { frame = nil }
-        let hidden: Bool?
-        if let n = number(value("hidden")), n == 0 || n == 1 { hidden = n == 1 }
-        else { hidden = nil }
+        let props = obj["properties"] as? [[String: Any]] ?? []
+        let imgs = props.filter { $0["propertyName"] as? String == "snapshotImage" }
+        guard imgs.count <= 1 else { throw ToolError("Duplicate snapshotImage property.") }
+        if let img = imgs.first { candidates.append((id, img)) }
+        func prop(_ k: String) -> Any? { props.first { $0["propertyName"] as? String == k }?["propertyValue"] }
+        let rf = prop("frame") as? [Any] ?? [], frame = rf.count == 4 ? rf.compactMap(vhFinite) : []
+        let hidden = vhFinite(prop("hidden")).flatMap { $0 == 0 || $0 == 1 ? $0 == 1 : nil }
         var children: [[String: Any]]?
-        if let group = object["childGroup"] {
-            guard let group = group as? [String: Any], let rawChildren = group["debugHierarchyObjects"] as? [Any] else {
+        if let group = obj["childGroup"] {
+            guard let list = (group as? [String: Any])?["debugHierarchyObjects"] as? [Any] else {
                 throw ToolError("View hierarchy response contains an invalid child group.")
             }
-            children = try rawChildren.enumerated().map { try parse($0.element, parent: id, order: $0.offset, depth: depth + 1) }
+            children = try list.enumerated().map { try parse($0.element, parent: id, order: $0.offset, depth: depth + 1) }
         }
-        let safeProperties = properties.map { property -> [String: Any] in
-            guard property["propertyName"] as? String == "snapshotImage" else { return property }
-            guard var value = property["propertyValue"] as? [String: Any] else {
-                var copy = property; copy["propertyValue"] = NSNull(); return copy
-            }
-            value.removeValue(forKey: "imageData")
-            var copy = property; copy["propertyValue"] = value; return copy
+        let safeProps = props.map { p -> [String: Any] in
+            guard p["propertyName"] as? String == "snapshotImage" else { return p }
+            var copy = p, img = p["propertyValue"] as? [String: Any]
+            img?.removeValue(forKey: "imageData"); copy["propertyValue"] = vhNull(img); return copy
         }
-        return ["id": id, "className": name, "parentID": parent as Any? ?? NSNull(), "siblingIndex": order,
-                "properties": safeProperties,
-                "assetID": nodeAssets[id] as Any? ?? NSNull(),
-                "textureUnavailableReason": nodeAssets[id] == nil ? (textureReasons[id] ?? "No captured snapshotImage.") : NSNull(),
-                "editToken": NSNull(), "editableProperties": [String](),
-                "geometry": geometryNodes[id] ?? NSNull(),
-                "frame": frame as Any? ?? NSNull(), "frameCoordinateSpace": "superview points",
-                "hidden": hidden as Any? ?? NSNull(), "alpha": number(value("alpha")) as Any? ?? NSNull(),
-                "accessibilityIdentifier": value("accessibilityIdentifier") as? String as Any? ?? NSNull(),
-                "accessibilityLabel": value("accessibilityLabel") as? String as Any? ?? NSNull(),
-                "children": children as Any? ?? NSNull()]
+        return ["id": id, "className": name, "parentID": vhNull(parent), "siblingIndex": order, "properties": safeProps,
+                "assetID": NSNull(), "textureUnavailableReason": "No captured snapshotImage.", "editToken": NSNull(),
+                "editableProperties": [String](), "geometry": vhNull(geomNodes[id]), "frame": vhNull(frame.count == 4 ? frame : nil),
+                "frameCoordinateSpace": "superview points", "hidden": vhNull(hidden), "alpha": vhNull(vhFinite(prop("alpha"))),
+                "accessibilityIdentifier": vhNull(prop("accessibilityIdentifier") as? String),
+                "accessibilityLabel": vhNull(prop("accessibilityLabel") as? String), "children": vhNull(children)]
     }
-    let roots = try windows.enumerated().map { try parse($0.element, parent: nil, order: $0.offset, depth: 0) }
+    var roots = try windows.enumerated().map { try parse($0.element, parent: nil, order: $0.offset, depth: 0) }
+    var totalEnc = 0, budgetsOK = candidates.count <= 64
+    for (_, p) in candidates {
+        guard let len = ((p["propertyValue"] as? [String: Any])?["imageData"] as? String)?.utf8.count else { continue }
+        if len > vhMaxEnc || totalEnc + len > vhMaxTotEnc { budgetsOK = false } else { totalEnc += len }
+    }
+    var assets: [String: [String: Any]] = [:], nodeAssets: [String: String] = [:], reasons: [String: String] = [:], decoded = 0
+    for (id, prop) in candidates {
+        guard budgetsOK else { reasons[id] = "Texture wire budget exceeded."; continue }
+        guard prop["propertyFormat"] as? String == "image", prop["propertyRuntimeType"] as? String == "UIImage",
+              vhNum(prop["fetchStatus"])?.doubleValue == 4, let val = prop["propertyValue"] as? [String: Any],
+              let data = val["imageData"] as? String, let meta = val["metadata"] as? [String: Any],
+              let pw = vhNum(meta["width"])?.doubleValue, let ph = vhNum(meta["height"])?.doubleValue,
+              pw.isFinite, ph.isFinite, pw > 0, ph > 0 else {
+            reasons[id] = "Image property or point dimensions unavailable."; continue
+        }
+        do {
+            let (asset, w, h) = try vhDecodePNG(data: data, pw: pw, ph: ph, captureID: captureID, nodeID: id)
+            guard decoded + w * h * 4 <= vhMaxDec else { throw TextureRejection(reason: "Decoded texture budget exceeded.") }
+            decoded += w * h * 4; let aid = UUID().uuidString; assets[aid] = asset; nodeAssets[id] = aid
+        } catch let rej as TextureRejection { reasons[id] = rej.reason }
+    }
+    if !candidates.isEmpty {
+        func attach(_ node: [String: Any]) -> [String: Any] {
+            var n = node; let id = node["id"] as! String
+            if let aid = nodeAssets[id] { n["assetID"] = aid; n["textureUnavailableReason"] = NSNull() }
+            else if let reason = reasons[id] { n["textureUnavailableReason"] = reason }
+            if let kids = node["children"] as? [[String: Any]] { n["children"] = kids.map(attach) }
+            return n
+        }
+        roots = roots.map(attach)
+    }
     return ["captureID": captureID, "capturedAt": capturedAt, "pid": pid, "roots": roots,
-            "identityScope": "capture and process lifetime only", "processLifetime": NSNull(),
-            "appIdentity": NSNull(), "screenGeometry": NSNull(), "screenshot": NSNull(), "assets": assets,
+            "identityScope": "capture and process lifetime only", "processLifetime": NSNull(), "appIdentity": NSNull(),
+            "screenGeometry": NSNull(), "screenshot": NSNull(), "assets": assets, "editing": NSNull(),
             "capabilities": ["textures": !assets.isEmpty, "editableProperties": [String](), "reasons": ["Editing is not qualified."]],
-            "editing": NSNull(),
             "coordinateLimit": "Frame is in superview points; transforms and screen conversion are unavailable."]
 }
 
-/// Editable node identity comes only from the owned registry traversal, never an
-/// address join against a separately collected DBGTargetHub hierarchy.
+private func vhNormalizeSwiftUI(_ rawSection: Any, result: [String: Any], captureID: String, target: [String: Any],
+                                nodes: [String: [String: Any]], assets: inout [String: [String: Any]],
+                                nodeAssets: inout [String: String]) throws -> [String: Any] {
+    guard var section = rawSection as? [String: Any], section["schemaVersion"] as? Int == 1,
+          section["captureID"] as? String == captureID, let scope = section["inspectionScope"] as? [String: Any],
+          let retScope = result["inspectionScope"] as? [String: Any], scope["deviceID"] as? String == target["deviceID"] as? String,
+          var hosts = section["hosts"] as? [[String: Any]], hosts.count <= 64 else {
+        throw ToolError("Invalid SwiftUI capture or inspection scope.")
+    }
+    guard try SimulatorViewInspectionScope(scope) == SimulatorViewInspectionScope(retScope) else { throw ToolError("Inspection scope differs.") }
+    let validStatus = ["available", "empty", "unavailable", "error", "overbudget"]
+    var hostIDs = Set<String>(), graphIDs = Set<String>(), graphCount = 0
+    for i in hosts.indices {
+        var host = hosts[i]
+        guard let tok = host["hostingNodeID"] as? String, let node = nodes[tok], hostIDs.insert(tok).inserted,
+              host["sceneID"] as? String == node["sceneID"] as? String, let graph = host["nodes"] as? [[String: Any]],
+              let status = host["status"] as? String, validStatus.contains(status), (status == "available") == !graph.isEmpty,
+              var ren = host["rendering"] as? [String: Any], ren["representation"] as? String == "hostingSubtreeComposite" else {
+            throw ToolError("Invalid SwiftUI hosting association or outcome.")
+        }
+        graphCount += graph.count; guard graphCount <= 4096 else { throw ToolError("SwiftUI node budget exceeded.") }
+        var localIDs = Set<String>()
+        for (ord, item) in graph.enumerated() {
+            guard let id = item["id"] as? String, id == "swiftui:\(captureID):\(tok):\(ord)", graphIDs.insert(id).inserted,
+                  item["editToken"] == nil, item["editableProperties"] == nil,
+                  let props = item["properties"] as? [[String: Any]], props.count <= 64,
+                  let child = item["childOrdinal"] as? Int, child >= 0,
+                  item["parentID"] is NSNull || (item["parentID"] as? String).map(localIDs.contains) == true else {
+                throw ToolError("Invalid SwiftUI topology or authority.")
+            }
+            var propIDs = Set<UInt32>()
+            for p in props {
+                guard let n = vhInt(p["id"], max: Double(UInt32.max)), propIDs.insert(n.uint32Value).inserted,
+                      p["attribute"] is [String: Any] else { throw ToolError("Invalid SwiftUI property ID or attribute.") }
+            }
+            localIDs.insert(id)
+        }
+        if ren["status"] as? String == "available" {
+            guard ren["drawHierarchyReturned"] as? Bool == true, let data = ren["data"] as? String,
+                  let pw = ren["pointWidth"] as? Double, let ph = ren["pointHeight"] as? Double else {
+                throw ToolError("SwiftUI composite lacks a successful draw receipt.")
+            }
+            guard let pid = (target["pid"] as? NSNumber)?.int32Value, pid > 0, data.utf8.count <= vhMaxEnc,
+                  pw.isFinite, ph.isFinite, pw > 0, ph > 0,
+                  var asset = (try? vhDecodePNG(data: data, pw: pw, ph: ph, captureID: captureID, nodeID: tok))?.asset else {
+                throw ToolError("SwiftUI composite PNG rejected.")
+            }
+            var cand = assets; if let old = nodeAssets[tok] { cand.removeValue(forKey: old) }
+            let aid = UUID().uuidString
+            asset["representation"] = "hostingSubtreeComposite"; asset["descendantContent"] = "all"
+            asset["sourceProperty"] = "drawHierarchy(afterScreenUpdates:false)"; cand[aid] = asset
+            let enc = cand.values.reduce(0) { $0 + (($1["data"] as? String)?.utf8.count ?? 0) }
+            let pix = cand.values.reduce(0) { $0 + ($1["pixelWidth"] as? Int ?? 0) * ($1["pixelHeight"] as? Int ?? 0) * 4 }
+            if cand.count <= 64 && enc <= vhMaxTotEnc && pix <= vhMaxDec { assets = cand; nodeAssets[tok] = aid; ren["assetID"] = aid }
+            else { ren["status"] = "overbudget"; ren["reason"] = "Shared texture budget exceeded." }
+        }
+        ["data", "pointWidth", "pointHeight"].forEach { ren.removeValue(forKey: $0) }
+        host["rendering"] = ren; hosts[i] = host
+    }
+    section["hosts"] = hosts; return section
+}
+
+/// Editable node identity comes only from the owned registry traversal, never an address join.
 func simulatorEditableViewHierarchySnapshot(result: [String: Any], target: [String: Any]) throws -> [String: Any] {
-    guard result["status"] as? String == "success",
-          let captureID = result["captureID"] as? String, UUID(uuidString: captureID) != nil,
-          let capturedAt = result["captureTime"] as? String,
-          let returnedTarget = result["target"] as? [String: Any], NSDictionary(dictionary: returnedTarget).isEqual(to: target),
+    guard result["status"] as? String == "success", let captureID = vhUUID(result["captureID"]), let capturedAt = result["captureTime"] as? String,
+          let retTgt = result["target"] as? [String: Any], NSDictionary(dictionary: retTgt).isEqual(to: target),
           var editing = result["editing"] as? [String: Any], editing["registryState"] as? String == "active",
-          let expires = editing["expiresAt"] as? NSNumber, CFGetTypeID(expires) != CFBooleanGetTypeID(), expires.doubleValue.isFinite,
-          let raw = result["editableNodes"] as? [[String: Any]], !raw.isEmpty, raw.count <= 20_000,
+          let expires = vhNum(editing["expiresAt"]), expires.doubleValue.isFinite,
+          let raw = result["editableNodes"] as? [[String: Any]], !raw.isEmpty, raw.count <= vhNodeLimit,
           let cleanup = result["cleanup"] as? [String: Any], cleanup["childrenReaped"] as? Bool == true,
-          cleanup["detach"] as? String == "success",
-          let recovery = cleanup["recovery"] as? [String: Any], recovery["verified"] as? Bool == true else {
+          cleanup["detach"] as? String == "success", (cleanup["recovery"] as? [String: Any])?["verified"] as? Bool == true else {
         throw ToolError("Editable capture lacks owned identity or verified cleanup.")
     }
-    for key in ["inspectionID", "ownerID", "targetEpoch"] {
-        guard let value = editing[key] as? String, UUID(uuidString: value) != nil,
-              value == result[key] as? String else { throw ToolError("Editable capture context differs.") }
+    guard ["inspectionID", "ownerID", "targetEpoch"].allSatisfy({ vhUUID(editing[$0]) != nil && editing[$0] as? String == result[$0] as? String }) else {
+        throw ToolError("Editable capture context differs.")
     }
-    var nodes: [String: [String: Any]] = [:]
-    var children: [String: [String]] = [:]
-    var roots: [String] = []
+    var nodes: [String: [String: Any]] = [:], children: [String: [String]] = [:], roots: [String] = []
     for node in raw {
-        guard let id = node["editToken"] as? String, UUID(uuidString: id) != nil, node["id"] as? String == id,
-              nodes[id] == nil, let name = node["className"] as? String, !name.isEmpty, name.utf8.count <= 512,
-              let window = node["windowToken"] as? String, UUID(uuidString: window) != nil,
-              let hidden = node["hidden"] as? NSNumber, CFGetTypeID(hidden) == CFBooleanGetTypeID(),
-              let alpha = node["alpha"] as? NSNumber, CFGetTypeID(alpha) != CFBooleanGetTypeID(),
-              alpha.doubleValue.isFinite, (0...1).contains(alpha.doubleValue),
-              let order = node["siblingIndex"] as? NSNumber, CFGetTypeID(order) != CFBooleanGetTypeID(),
-              order.doubleValue >= 0, order.doubleValue <= 20_000, order.doubleValue.rounded() == order.doubleValue else {
+        guard let id = vhUUID(node["editToken"]), node["id"] as? String == id, nodes[id] == nil,
+              let name = node["className"] as? String, !name.isEmpty, name.utf8.count <= 512,
+              vhUUID(node["windowToken"]) != nil, vhIsBool(node["hidden"]),
+              let alpha = vhNum(node["alpha"])?.doubleValue, (0...1).contains(alpha),
+              vhInt(node["siblingIndex"], max: Double(vhNodeLimit)) != nil else {
             throw ToolError("Invalid editable node identity or value.")
         }
         nodes[id] = node
         if node["parentToken"] is NSNull { roots.append(id) }
-        else if let parent = node["parentToken"] as? String, UUID(uuidString: parent) != nil {
-            children[parent, default: []].append(id)
-        } else { throw ToolError("Invalid editable node parent.") }
+        else if let p = vhUUID(node["parentToken"]) { children[p, default: []].append(id) }
+        else { throw ToolError("Invalid editable node parent.") }
     }
-    for (id, node) in nodes {
-        guard let window = node["windowToken"] as? String, nodes[window] != nil,
-              node["parentToken"] is NSNull || (node["parentToken"] as? String).flatMap({ nodes[$0] }) != nil else {
-            throw ToolError("Editable node graph is incomplete: \(id)")
-        }
-    }
-    var assets: [String: [String: Any]] = [:]
-    var nodeAssets: [String: String] = [:]
-    var textureReasons: [String: String] = [:]
-    let textureState = result["textureCapture"] as? [String: Any]
-    var textureReason = textureState?["reason"] as? String ?? "No matching texture was returned by the collector."
-    if let hierarchy = result["hierarchy"] as? [String: Any], let groups = hierarchy["topLevelGroups"] as? [String: Any],
-       let joins = result["textureJoins"] as? [String: [String: Any]], joins.count <= 20_000,
-       joins.values.compactMap({ $0["nodeToken"] as? String }).count == joins.count,
-       Set(joins.values.compactMap { $0["nodeToken"] as? String }).count == joins.count,
-       textureState?["sameOperationIdentity"] as? Bool == true, let pid = target["pid"] as? NSNumber {
+    guard nodes.values.allSatisfy({ n in
+        (n["windowToken"] as? String).flatMap({ nodes[$0] }) != nil &&
+        (n["parentToken"] is NSNull || (n["parentToken"] as? String).flatMap({ nodes[$0] }) != nil)
+    }) else { throw ToolError("Editable node graph is incomplete.") }
+    var assets: [String: [String: Any]] = [:], nodeAssets: [String: String] = [:], reasons: [String: String] = [:]
+    let texState = result["textureCapture"] as? [String: Any]
+    var texReason = texState?["reason"] as? String ?? "No matching texture was returned by the collector."
+    if let groups = (result["hierarchy"] as? [String: Any])?["topLevelGroups"] as? [String: Any],
+       let joins = result["textureJoins"] as? [String: [String: Any]], joins.count <= vhNodeLimit,
+       case let tokens = joins.values.compactMap({ $0["nodeToken"] as? String }),
+       tokens.count == joins.count, Set(tokens).count == joins.count,
+       texState?["sameOperationIdentity"] as? Bool == true, let pid = target["pid"] as? NSNumber {
         do {
-            // Reuse every existing wire/PNG/aggregate check. These are same-expression
-            // joins made while all captured views were strongly held, then graph-checked.
-            let textures = try simulatorViewHierarchySnapshot(groups: groups, pid: pid.int32Value,
-                                                              captureID: captureID, capturedAt: capturedAt)
-            let decodedAssets = textures["assets"] as? [String: [String: Any]] ?? [:]
-            var seenTokens = Set<String>()
+            let tex = try simulatorViewHierarchySnapshot(groups: groups, pid: pid.int32Value, captureID: captureID, capturedAt: capturedAt)
+            let decoded = tex["assets"] as? [String: [String: Any]] ?? [:]; var seen = Set<String>()
             func join(_ raw: [String: Any]) {
-                if let address = raw["id"] as? String, let binding = joins[address],
-                   let token = binding["nodeToken"] as? String, let node = nodes[token],
-                   node["className"] as? String == binding["className"] as? String,
-                   raw["className"] as? String == binding["className"] as? String,
-                   (raw["parentID"] as? String) == (binding["parentAddress"] as? String),
-                   seenTokens.insert(token).inserted {
-                    let expectedParent = node["parentToken"] as? String
-                    let joinedParent = (binding["parentAddress"] as? String).flatMap { joins[$0]?["nodeToken"] as? String }
-                    if expectedParent == joinedParent {
-                        if let assetID = raw["assetID"] as? String, var asset = decodedAssets[assetID] {
-                            asset["nodeID"] = token
-                            asset["identityJoin"] = "same operation; retained live view and verified class/parent graph"
-                            assets[assetID] = asset; nodeAssets[token] = assetID
-                        } else { textureReasons[token] = raw["textureUnavailableReason"] as? String }
-                    } else { textureReasons[token] = "Texture parent identity does not match the editable node." }
+                if let addr = raw["id"] as? String, let b = joins[addr], let tok = b["nodeToken"] as? String,
+                   let node = nodes[tok], node["className"] as? String == b["className"] as? String,
+                   raw["className"] as? String == b["className"] as? String,
+                   (raw["parentID"] as? String) == (b["parentAddress"] as? String), seen.insert(tok).inserted {
+                    let jp = (b["parentAddress"] as? String).flatMap { joins[$0]?["nodeToken"] as? String }
+                    if (node["parentToken"] as? String) != jp { reasons[tok] = "Texture parent identity does not match the editable node." }
+                    else if let aid = raw["assetID"] as? String, var asset = decoded[aid] {
+                        asset["nodeID"] = tok; asset["identityJoin"] = "same operation; retained live view and verified class/parent graph"
+                        assets[aid] = asset; nodeAssets[tok] = aid
+                    } else { reasons[tok] = raw["textureUnavailableReason"] as? String }
                 }
                 for child in raw["children"] as? [[String: Any]] ?? [] { join(child) }
             }
-            for root in textures["roots"] as? [[String: Any]] ?? [] { join(root) }
-        } catch {
-            textureReason = "Texture hierarchy was rejected: \(error)"
-        }
+            for root in tex["roots"] as? [[String: Any]] ?? [] { join(root) }
+        } catch { texReason = "Texture hierarchy was rejected: \(error)" }
     }
     var swiftUI: [String: Any]?
-    if let rawSection = result["swiftUI"] {
-        guard var section = rawSection as? [String: Any], section["schemaVersion"] as? Int == 1,
-              section["captureID"] as? String == captureID,
-              let scope = section["inspectionScope"] as? [String: Any],
-              let returnedScope = result["inspectionScope"] as? [String: Any],
-              NSDictionary(dictionary: scope).isEqual(to: returnedScope),
-              scope["deviceID"] as? String == target["deviceID"] as? String,
-              var hosts = section["hosts"] as? [[String: Any]], hosts.count <= 64 else {
-            throw ToolError("Invalid SwiftUI capture or inspection scope.")
-        }
-        guard try SimulatorViewInspectionScope(scope) == SimulatorViewInspectionScope(returnedScope) else {
-            throw ToolError("Inspection scope differs.")
-        }
-        var hostIDs = Set<String>(), graphIDs = Set<String>()
-        var graphCount = 0
-        for index in hosts.indices {
-            var host = hosts[index]
-            guard let token = host["hostingNodeID"] as? String, let node = nodes[token], hostIDs.insert(token).inserted,
-                  host["sceneID"] as? String == node["sceneID"] as? String,
-                  let graph = host["nodes"] as? [[String: Any]],
-                  let status = host["status"] as? String, ["available", "empty", "unavailable", "error", "overbudget"].contains(status),
-                  (status == "available") == !graph.isEmpty,
-                  var rendering = host["rendering"] as? [String: Any],
-                  rendering["representation"] as? String == "hostingSubtreeComposite" else {
-                throw ToolError("Invalid SwiftUI hosting association or outcome.")
-            }
-            graphCount += graph.count
-            guard graphCount <= 4096 else { throw ToolError("SwiftUI node budget exceeded.") }
-            let prefix = "swiftui:\(captureID):\(token):"
-            var localIDs = Set<String>()
-            for (ordinal, item) in graph.enumerated() {
-                guard let id = item["id"] as? String, id == prefix + String(ordinal), graphIDs.insert(id).inserted,
-                      item["editToken"] == nil, item["editableProperties"] == nil,
-                      let properties = item["properties"] as? [[String: Any]], properties.count <= 64,
-                      let child = item["childOrdinal"] as? Int, child >= 0,
-                      item["parentID"] is NSNull || (item["parentID"] as? String).map({ localIDs.contains($0) }) == true else {
-                    throw ToolError("Invalid SwiftUI topology or authority.")
-                }
-                var propertyIDs = Set<UInt32>()
-                for property in properties {
-                    guard let number = property["id"] as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
-                          number.doubleValue >= 0, number.doubleValue <= Double(UInt32.max),
-                          number.doubleValue.rounded() == number.doubleValue,
-                          propertyIDs.insert(number.uint32Value).inserted, property["attribute"] is [String: Any] else {
-                        throw ToolError("Invalid SwiftUI property ID or attribute.")
-                    }
-                }
-                localIDs.insert(id)
-            }
-            if rendering["status"] as? String == "available" {
-                guard rendering["drawHierarchyReturned"] as? Bool == true,
-                      let data = rendering["data"] as? String,
-                      let width = rendering["pointWidth"] as? Double, let height = rendering["pointHeight"] as? Double else {
-                    throw ToolError("SwiftUI composite lacks a successful draw receipt.")
-                }
-                let property: [String: Any] = ["propertyName": "snapshotImage", "propertyFormat": "image",
-                    "propertyRuntimeType": "UIImage", "fetchStatus": 4,
-                    "propertyValue": ["imageData": data, "metadata": ["width": width, "height": height]]]
-                let object: [String: Any] = ["objectID": token, "className": node["className"]!, "properties": [property]]
-                let decoded = try simulatorViewHierarchySnapshot(groups: ["com.apple.UIKit.UIWindow": ["debugHierarchyObjects": [object]]],
-                    pid: (target["pid"] as? NSNumber)?.int32Value ?? 0, captureID: captureID, capturedAt: capturedAt)
-                guard let pair = (decoded["assets"] as? [String: [String: Any]])?.first else {
-                    throw ToolError("SwiftUI composite PNG rejected.")
-                }
-                var candidate = assets
-                if let old = nodeAssets[token] { candidate.removeValue(forKey: old) }
-                var asset = pair.value
-                asset["representation"] = "hostingSubtreeComposite"; asset["descendantContent"] = "all"
-                asset["sourceProperty"] = "drawHierarchy(afterScreenUpdates:false)"
-                candidate[pair.key] = asset
-                let encoded = candidate.values.reduce(0) { $0 + (($1["data"] as? String)?.utf8.count ?? 0) }
-                let pixels = candidate.values.reduce(0) { $0 + ($1["pixelWidth"] as? Int ?? 0) * ($1["pixelHeight"] as? Int ?? 0) * 4 }
-                if candidate.count <= 64 && encoded <= 16 * 1024 * 1024 && pixels <= 128 * 1024 * 1024 {
-                    assets = candidate; nodeAssets[token] = pair.key; rendering["assetID"] = pair.key
-                } else {
-                    rendering["status"] = "overbudget"; rendering["reason"] = "Shared texture budget exceeded."
-                }
-            }
-            rendering.removeValue(forKey: "data"); rendering.removeValue(forKey: "pointWidth"); rendering.removeValue(forKey: "pointHeight")
-            host["rendering"] = rendering; hosts[index] = host
-        }
-        section["hosts"] = hosts; swiftUI = section
-    } else if result["swiftUIRaw"] != nil || result["inspectionScope"] != nil {
-        throw ToolError("SwiftUI section was not normalized.")
-    }
+    if let rawSec = result["swiftUI"] {
+        swiftUI = try vhNormalizeSwiftUI(rawSec, result: result, captureID: captureID, target: target, nodes: nodes, assets: &assets, nodeAssets: &nodeAssets)
+    } else if result["swiftUIRaw"] != nil || result["inspectionScope"] != nil { throw ToolError("SwiftUI section was not normalized.") }
     var visited = Set<String>()
+    func order(_ id: String) -> Int { nodes[id]?["siblingIndex"] as? Int ?? 0 }
     func build(_ id: String, window: String, depth: Int) throws -> [String: Any] {
-        guard depth <= 512, visited.insert(id).inserted, var node = nodes[id], node["windowToken"] as? String == window else {
-            throw ToolError("Editable graph has a cycle, depth overflow, or changed window.")
-        }
-        let ids = (children[id] ?? []).sorted { (nodes[$0]?["siblingIndex"] as? Int ?? 0) < (nodes[$1]?["siblingIndex"] as? Int ?? 0) }
+        guard depth <= vhDepthLimit, visited.insert(id).inserted, var node = nodes[id],
+              node["windowToken"] as? String == window else { throw ToolError("Editable graph has a cycle, depth overflow, or changed window.") }
         node["parentID"] = node.removeValue(forKey: "parentToken")
-        node["children"] = try ids.map { try build($0, window: window, depth: depth + 1) }
+        node["children"] = try (children[id] ?? []).sorted { order($0) < order($1) }.map { try build($0, window: window, depth: depth + 1) }
         node["editableProperties"] = ["hidden", "alpha"]
-        node["properties"] = [["propertyName": "hidden", "propertyValue": node["hidden"]!],
-                              ["propertyName": "alpha", "propertyValue": node["alpha"]!]]
-        node["assetID"] = nodeAssets[id] as Any? ?? NSNull()
-        node["textureUnavailableReason"] = nodeAssets[id] == nil ? (textureReasons[id] ?? textureReason) : NSNull()
-        node["frameCoordinateSpace"] = "superview points"
-        node["accessibilityIdentifier"] = NSNull(); node["accessibilityLabel"] = NSNull()
+        node["properties"] = [["propertyName": "hidden", "propertyValue": node["hidden"]!], ["propertyName": "alpha", "propertyValue": node["alpha"]!]]
+        node["assetID"] = vhNull(nodeAssets[id])
+        node["textureUnavailableReason"] = nodeAssets[id] == nil ? (reasons[id] ?? texReason) : NSNull()
+        node["frameCoordinateSpace"] = "superview points"; node["accessibilityIdentifier"] = NSNull(); node["accessibilityLabel"] = NSNull()
         return node
     }
-    roots.sort { (nodes[$0]?["siblingIndex"] as? Int ?? 0) < (nodes[$1]?["siblingIndex"] as? Int ?? 0) }
-    let tree = try roots.map { try build($0, window: $0, depth: 0) }
+    let tree = try roots.sorted { order($0) < order($1) }.map { try build($0, window: $0, depth: 0) }
     guard visited.count == nodes.count else { throw ToolError("Editable capture has unreachable nodes.") }
-    let formatter = ISO8601DateFormatter(); formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    editing["expiresAt"] = formatter.string(from: Date(timeIntervalSince1970: expires.doubleValue))
-    let hasSwiftUIHostingView = nodes.values.contains {
-        let name = $0["className"] as? String ?? ""
-        return name.hasPrefix("_TtGC7SwiftUI14_UIHostingView") || name.hasPrefix("SwiftUI._UIHostingView<")
-    }
-    let renderingLimitations = hasSwiftUIHostingView && swiftUI == nil
-        ? ["SwiftUI 텍스트·도형이 텍스처에서 누락될 수 있습니다. 트리는 UIKit 뷰 계층입니다."] : []
-    var snapshot: [String: Any] = ["captureID": captureID, "capturedAt": capturedAt, "processLifetime": target, "roots": tree,
-            "assets": assets, "editing": editing, "screenGeometry": NSNull(),
-            "capabilities": ["textures": !assets.isEmpty, "editableProperties": ["hidden", "alpha"],
-                             "renderingLimitations": renderingLimitations,
-                             "reasons": renderingLimitations + (assets.isEmpty ? [textureReason] : [])],
-            "verified": false, "overlayEnabled": false]
-    if let swiftUI { snapshot["swiftUI"] = swiftUI; snapshot["inspectionScope"] = swiftUI["inspectionScope"] }
-    return snapshot
+    let iso = ISO8601DateFormatter(); iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    editing["expiresAt"] = iso.string(from: Date(timeIntervalSince1970: expires.doubleValue))
+    let hasHost = nodes.values.contains { let n = $0["className"] as? String ?? ""; return n.hasPrefix("_TtGC7SwiftUI14_UIHostingView") || n.hasPrefix("SwiftUI._UIHostingView<") }
+    let limits = hasHost && swiftUI == nil ? ["SwiftUI 텍스트·도형이 텍스처에서 누락될 수 있습니다. 트리는 UIKit 뷰 계층입니다."] : []
+    var snap: [String: Any] = ["captureID": captureID, "capturedAt": capturedAt, "processLifetime": target, "roots": tree, "assets": assets,
+                               "editing": editing, "screenGeometry": NSNull(), "verified": false, "overlayEnabled": false,
+                               "capabilities": ["textures": !assets.isEmpty, "editableProperties": ["hidden", "alpha"],
+                                                "renderingLimitations": limits, "reasons": limits + (assets.isEmpty ? [texReason] : [])]]
+    if let swiftUI { snap["swiftUI"] = swiftUI; snap["inspectionScope"] = swiftUI["inspectionScope"] }
+    return snap
 }

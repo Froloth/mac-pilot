@@ -1,131 +1,78 @@
-// Simulator status on the Mac: the booted simulators, the screen that is on and its rotation, and which agent session
-// uses each (simulator-pilot's `sim-pilot claim`), in mac-cu's menu bar menu and in a small window that keeps itself
-// up to date. It is the same for Claude Code, Codex and the person: nothing here depends on an agent.
-
 import AppKit
 
 struct SimulatorStatus: Equatable {
-    let name: String
-    let udid: String
-    let runtime: String
-    let screen: String   // "LCD-1 rot90", or "" when devicectl gives no displays
-    let user: String     // the session that claimed it (its note, else its id), or ""
-    let since: String
-
+    let name, udid, runtime, screen, user, since: String
     var line: String {
         [name, runtime, screen.isEmpty ? nil : "화면 \(screen)", user.isEmpty ? "사용 기록 없음" : "사용: \(user)"]
             .compactMap { $0 }.joined(separator: " · ")
     }
 }
-
-/// simulator-pilot's claims (Library/Application Support/sim-pilot/claims.json): udid → (who, since), for sessions
-/// whose process still runs.
 func simulatorClaims(explicitOnly: Bool = false) -> [String: (String, String)] {
     CollaborationStore.standard.state().claims.filter { !explicitOnly || !$0.value.auto }.mapValues { ($0.label, $0.since) }
 }
-
-/// The status of each booted simulator (devicectl takes about 0.15 s a device).
 func collectSimulatorStatus() -> [SimulatorStatus] {
     guard let devices = try? simulatorDevices().filter(isBooted) else { return [] }
     let claims = simulatorClaims()
-    return devices.map { device in
-        let id = udid(of: device)
-        let integrated = (displays(of: id) ?? []).filter { ($0["type"] as? [String: Any])?["integrated"] != nil }
+    return devices.map { dev in
+        let id = udid(of: dev), integrated = integratedSimulatorDisplays(displays(of: id) ?? [])
         let on = integrated.count > 1 ? integrated.first { $0["active"] as? Bool == true } : integrated.first
         let screen = on.map { "\($0["name"] as? String ?? "?") \($0["currentOrientation"] as? String ?? "")" } ?? ""
-        let runtime = (device.value(forKey: "runtime") as? NSObject)?.value(forKey: "name") as? String ?? ""
-        return SimulatorStatus(name: device.value(forKey: "name") as? String ?? id, udid: id, runtime: runtime,
+        let rt = (dev.value(forKey: "runtime") as? NSObject)?.value(forKey: "name") as? String ?? ""
+        return SimulatorStatus(name: dev.value(forKey: "name") as? String ?? id, udid: id, runtime: rt,
                                screen: integrated.count > 1 ? "\(screen) (화면 \(integrated.count)개)" : screen,
                                user: claims[id]?.0 ?? "", since: claims[id]?.1 ?? "")
     }.sorted { $0.name < $1.name }
 }
 
-/// The latest status. Each read starts one devicectl per booted simulator, so the board reads every 5 seconds only
-/// while something shows it (an LCD window, the status or management window, the open menu) and once a minute
-/// otherwise; opening the menu or a window asks for a read at once.
 final class SimulatorStatusBoard {
-    static let shared = SimulatorStatusBoard()
-    static let idleInterval: TimeInterval = 60
-    private let lock = NSLock()
-    private var latest: [SimulatorStatus] = []
-    private var updated = Date.distantPast
-    private var lastRead: TimeInterval = -.infinity
-    private var timer: DispatchSourceTimer?
-    private let queue = DispatchQueue(label: "mac-cu.simulator-status", qos: .utility, autoreleaseFrequency: .workItem)
-    var onChange: (() -> Void)?
-    /// Main thread: true while a window or the menu shows the board.
-    var isShown: () -> Bool = { true }
-
-    var statuses: [SimulatorStatus] { lock.lock(); defer { lock.unlock() }; return latest }
-    var updatedAt: Date { lock.lock(); defer { lock.unlock() }; return updated }
-
-    /// Whether a tick reads now: always while shown, else only after idleInterval.
+    static let shared = SimulatorStatusBoard(), idleInterval: TimeInterval = 60
+    private let lock = NSLock(), queue = DispatchQueue(label: "mac-cu.simulator-status", qos: .utility, autoreleaseFrequency: .workItem)
+    private var latest: [SimulatorStatus] = [], updated = Date.distantPast, lastRead: TimeInterval = -.infinity, timer: DispatchSourceTimer?
+    var onChange: (() -> Void)?, isShown: () -> Bool = { true }
+    var statuses: [SimulatorStatus] { lock.withLock { latest } }
+    var updatedAt: Date { lock.withLock { updated } }
     static func shouldRead(shown: Bool, sinceLastRead: TimeInterval) -> Bool { shown || sinceLastRead >= idleInterval }
-
     func start() {
         guard timer == nil else { return }
-        let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now(), repeating: 5, leeway: .seconds(1))
-        timer.setEventHandler { [weak self] in self?.tick(force: false) }
-        timer.resume()
-        self.timer = timer
+        let t = DispatchSource.makeTimerSource(queue: queue)
+        t.schedule(deadline: .now(), repeating: 5, leeway: .seconds(1))
+        t.setEventHandler { [weak self] in self?.tick(force: false) }; t.resume(); timer = t
     }
-
-    /// Reads now, off the caller's thread (the menu or a window was just opened).
     func refresh() { queue.async { [weak self] in self?.tick(force: true) } }
-
     private func tick(force: Bool) {
-        let shown = DispatchQueue.main.sync { isShown() }
-        let now = ProcessInfo.processInfo.systemUptime
+        let shown = DispatchQueue.main.sync { isShown() }, now = ProcessInfo.processInfo.systemUptime
         guard force || Self.shouldRead(shown: shown, sinceLastRead: now - lastRead) else { return }
         lastRead = now
         let read = collectSimulatorStatus()
-        lock.lock(); let changed = read != latest; latest = read; updated = Date(); lock.unlock()
-        // The status window shows the time of the read; everything else only needs a change.
+        let changed = lock.withLock { let diff = read != latest; latest = read; updated = Date(); return diff }
         if changed || shown { DispatchQueue.main.async { self.onChange?() } }
     }
 }
 
-/// A small window that lists the simulators and redraws itself with the board.
 final class SimulatorStatusWindow: NSObject {
     static let shared = SimulatorStatusWindow()
-    private var panel: NSPanel?
-    private var textView: NSTextView?
-
+    private var panel: NSPanel?, textView: NSTextView?
+    var isVisible: Bool { panel?.isVisible == true }
     func show() {
         if panel == nil {
-            let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 560, height: 320),
-                                styleMask: [.titled, .closable, .resizable, .utilityWindow], backing: .buffered, defer: false)
-            panel.title = "시뮬레이터 상태 (mac-cu)"
-            panel.isFloatingPanel = true
-            panel.hidesOnDeactivate = false
-            let scroll = NSTextView.scrollableTextView()  // wraps to the width and scrolls from the top
-            let textView = scroll.documentView as! NSTextView
-            textView.isEditable = false
-            textView.setAccessibilityLabel("시뮬레이터 상태와 마지막 확인 시각")
-            textView.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
-            textView.textContainerInset = NSSize(width: 8, height: 8)
-            panel.contentView = scroll
-            panel.center()
-            self.panel = panel
-            self.textView = textView
+            let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 560, height: 320),
+                            styleMask: [.titled, .closable, .resizable, .utilityWindow], backing: .buffered, defer: false)
+            p.title = "시뮬레이터 상태 (mac-cu)"; p.isFloatingPanel = true; p.hidesOnDeactivate = false
+            let scroll = NSTextView.scrollableTextView(), tv = scroll.documentView as! NSTextView
+            tv.isEditable = false; tv.setAccessibilityLabel("시뮬레이터 상태와 마지막 확인 시각")
+            tv.font = .monospacedSystemFont(ofSize: 12, weight: .regular); tv.textContainerInset = NSSize(width: 8, height: 8)
+            p.contentView = scroll; p.center(); panel = p; textView = tv
         }
-        panel?.orderFrontRegardless()
-        redraw()
-        SimulatorStatusBoard.shared.refresh()
+        panel?.orderFrontRegardless(); redraw(); SimulatorStatusBoard.shared.refresh()
     }
-
-    var isVisible: Bool { panel?.isVisible == true }
-
     func redraw() {
-        guard let panel, panel.isVisible, let textView else { return }  // A hidden window is drawn when it is shown.
+        guard let panel, panel.isVisible, let textView else { return }
         let board = SimulatorStatusBoard.shared
         guard board.updatedAt != .distantPast else { textView.string = "시뮬레이터 상태를 읽는 중…"; return }
         let time = DateFormatter.localizedString(from: board.updatedAt, dateStyle: .none, timeStyle: .medium)
-        let rows = board.statuses.map { status in
-            "\(status.name)  \(status.runtime)\n  \(status.screen.isEmpty ? "화면 정보 없음" : "켜진 화면: \(status.screen)")\n  " +
-                (status.user.isEmpty ? "사용 기록 없음 (sim-pilot claim으로 기록)" : "사용 중: \(status.user)\(status.since.isEmpty ? "" : " · \(status.since)부터")") +
-                "\n  \(status.udid)"
+        let rows = board.statuses.map { s in
+            "\(s.name)  \(s.runtime)\n  \(s.screen.isEmpty ? "화면 정보 없음" : "켜진 화면: \(s.screen)")\n  " +
+                (s.user.isEmpty ? "사용 기록 없음 (sim-pilot claim으로 기록)" : "사용 중: \(s.user)\(s.since.isEmpty ? "" : " · \(s.since)부터")") + "\n  \(s.udid)"
         }
         textView.string = (rows.isEmpty ? "부팅된 시뮬레이터가 없습니다." : rows.joined(separator: "\n\n")) +
             "\n\n\(time)에 읽음 · 이 창이 열려 있는 동안 5초마다 새로 읽습니다. 다른 세션이 쓰는 기기는 끄거나 접기 전에 그 세션에 물어보세요."

@@ -11,7 +11,7 @@ tests = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(tests))
 from native_check_support import check_routes, run_owned, instances
 source = tests.parent / 'skills/mac-computer-use/scripts/mac-cu-src'
-owned = [source/'SimulatorInspectionLifecycle.swift', Path(__file__).with_name('Stubs.swift'), Path(__file__).with_name('main.swift')]
+owned = [source/'SimulatorTargetIdentity.swift', source/'SimulatorInspectionLifecycle.swift', Path(__file__).with_name('Stubs.swift'), Path(__file__).with_name('main.swift')]
 out = Path(tempfile.mkdtemp(prefix='mac-pilot-inspection-lifecycle-', dir='/tmp'))
 with (out/'compile.log').open('w') as log:
     subprocess.run(['xcrun','swiftc',*map(str,owned),'-o',str(out/'check')],stdout=log,stderr=subprocess.STDOUT,check=True,timeout=60)

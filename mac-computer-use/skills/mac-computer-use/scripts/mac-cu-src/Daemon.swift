@@ -1,241 +1,128 @@
-// The menu bar daemon (`mac-cu --daemon`, run from mac-cu.app) and the thin client (no arguments).
-//
-// One daemon per user does the work: the Accessibility and Screen Recording permissions belong to mac-cu.app
-// itself (not to the app that runs the agent), and the approvals of a session, the devtools Chrome and the
-// simulator connections stay while it runs. The menu shows the version, the sessions and what they do, the
-// permissions, the modes, and checks for a plugin update.
-//
-// Claude Code and Codex start the client as the MCP stdio server. It connects to daemon.sock, and when the
-// daemon does not run it starts it with `/usr/bin/open -a` (launchd starts the app, so the daemon is the
-// responsible process of its permissions; a child process of the client would give them to the agent's app).
-// Then it copies lines from stdin to the socket and back, without reading them.
-//
-// Socket protocol: one JSON line each way. Lines with a "mac-cu" key are control lines:
-//   client → {"mac-cu":"hello","version":…,"agent":…,"env":{…}}  daemon → {"mac-cu":"hello","version":…}
-//   client → {"mac-cu":"quit"}                                  the daemon removes the socket and exits
-//   client → {"mac-cu":"permissions"}                           daemon → {"mac-cu":"permissions","accessibility":…,
-//                                                                         "screenRecording":…,"text":…}
-// Every other line is an MCP JSON-RPC message, answered on the same connection.
-
+// Menu bar daemon (`mac-cu --daemon`, from mac-cu.app) and thin MCP stdio client.
 import AppKit
 
 let supportFolder = savedAllowList.deletingLastPathComponent()
 let daemonSocket = supportFolder.appendingPathComponent("daemon.sock")
 let daemonBundle = supportFolder.appendingPathComponent("mac-cu.app")
 let daemonBundleID = "com.kakao.mac-cu"
-
-/// The Korean tool names of the Claude Code band (hooks/register.tsx TOOLS).
 let toolNames = ["act": "앱 조작", "get_app_state": "창 읽기", "browser": "브라우저", "simulator": "시뮬레이터",
                  "webinspector": "웹 인스펙터", "device": "실기기", "sensor_replay": "센서 재생", "decide": "판단"]
 
-/// "1.14.0" is newer than "1.13.2".
 func isNewer(_ a: String, than b: String) -> Bool {
-    let (x, y) = (a.split(separator: ".").map { Int($0) ?? 0 }, b.split(separator: ".").map { Int($0) ?? 0 })
-    return y.lexicographicallyPrecedes(x)
+    let parts = { (s: String) in s.split(separator: ".").map { Int($0) ?? 0 } }
+    return parts(b).lexicographicallyPrecedes(parts(a))
 }
-
 func writeLine(_ fd: Int32, _ message: [String: Any]) -> Bool {
     guard var data = try? JSONSerialization.data(withJSONObject: message, options: [.withoutEscapingSlashes]) else { return false }
-    data.append(0x0a)
-    return writeAll(fd, data)
+    data.append(0x0a); return writeAll(fd, data)
 }
-
-/// Sends a line and returns the first line back (up to 10 seconds).
 func exchange(_ fd: Int32, _ message: [String: Any]) -> [String: Any]? {
-    var time = timeval(tv_sec: 10, tv_usec: 0)
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &time, socklen_t(MemoryLayout<timeval>.size))
-    defer {
-        time = timeval(tv_sec: 0, tv_usec: 0)
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &time, socklen_t(MemoryLayout<timeval>.size))
-    }
+    let setTimeout = { (s: Int) in var tv = timeval(tv_sec: s, tv_usec: 0); setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size)) }
+    setTimeout(10); defer { setTimeout(0) }
     guard writeLine(fd, message) else { return nil }
-    var reply: [String: Any]?
-    readLines(fd) { line in
-        reply = try? JSONSerialization.jsonObject(with: line) as? [String: Any]
-        return false
-    }
-    return reply
+    var reply: [String: Any]?; readLines(fd) { reply = parseJSONDict($0); return false }; return reply
 }
 
 // MARK: - Daemon
 
-/// An agent session. approvedApps: the apps the user allowed for this session ("until the session ends").
 final class AgentSession {
-    let activityID = UUID()
-    var physicalTestEnd: (device: UUID, reason: String)?
-    var physicalTestAllowed: UUID?
+    let activityID = UUID(), fd: Int32
+    var physicalTestEnd: (device: UUID, reason: String)?, physicalTestAllowed: UUID?
     var lastEndedDesktopChain: (id: String, app: NSRunningApplication)?
-    let fd: Int32
-    var agent = "?"
-    var version = ""
-    /// Who the session is, for the simulator use records (SimulatorCollaboration.swift). Set by its hello.
-    var identity: AgentIdentity?
-    var env: [String: String] = [:]
-    var approvedApps: Set<String> = []
+    var agent = "?", version = "", identity: AgentIdentity?, env: [String: String] = [:], approvedApps: Set<String> = []
     var current: (tool: String, target: String, started: Date)?
-    private let requestLock = NSLock()
-    private var disconnected = false
-    private var requestID = ""
-    private var cancelledIDs: Set<String> = []
+    private let lock = NSLock()
+    private var disconnected = false, requestID = "", cancelledIDs: Set<String> = []
+
     init(fd: Int32) { self.fd = fd }
     func write(_ message: [String: Any]) { _ = writeLine(fd, message) }
-    func beginRequest(_ id: Any?) {
-        requestLock.lock(); defer { requestLock.unlock() }
-        requestID = id.map { String(reflecting: $0) } ?? ""
-    }
-    func cancelRequest(_ id: Any) {
-        requestLock.lock(); defer { requestLock.unlock() }
-        cancelledIDs.insert(String(reflecting: id))
-    }
-    func endRequest() {
-        requestLock.lock(); defer { requestLock.unlock() }
-        cancelledIDs.remove(requestID)
-        requestID = ""
-    }
-    func disconnect() {
-        requestLock.lock(); defer { requestLock.unlock() }
-        disconnected = true
-    }
-    var requestCancelled: Bool {
-        requestLock.lock(); defer { requestLock.unlock() }
-        return disconnected || cancelledIDs.contains(requestID)
-    }
-    var activityRequestID: String {
-        requestLock.lock(); defer { requestLock.unlock() }
-        return requestID
-    }
+    func beginRequest(_ id: Any?) { lock.withLock { requestID = id.map { String(reflecting: $0) } ?? "" } }
+    func cancelRequest(_ id: Any) { lock.withLock { _ = cancelledIDs.insert(String(reflecting: id)) } }
+    func endRequest() { lock.withLock { cancelledIDs.remove(requestID); requestID = "" } }
+    func disconnect() { lock.withLock { disconnected = true } }
+    var requestCancelled: Bool { lock.withLock { disconnected || cancelledIDs.contains(requestID) } }
+    var activityRequestID: String { lock.withLock { requestID } }
 }
 
 let connectionsLock = NSLock()
-var connections: [AgentSession] = []
-/// The connection whose request handle() runs now: approve() and the env values read it.
-var currentSession: AgentSession?
-// shortcut: one serial queue, so an approval dialog of one session (up to 3 minutes) holds the other sessions;
-// make the app tools alone serial when sessions overlap often.
-// Each request drains its autorelease pool: a reply with a screenshot or a view capture is tens of megabytes, and
-// without this the buffers stay until the worker thread goes idle (never, while LCD windows poll every 2 seconds).
+var connections: [AgentSession] = [], currentSession: AgentSession?, menuBar: MenuBar?
 let handleQueue = DispatchQueue(label: "mac-cu.handle", autoreleaseFrequency: .workItem)
-var menuBar: MenuBar?
 
 func quitDaemon() -> Never {
     PhysicalXCTestSession.daemonWillExit()
-    // A paste's restore timer would not run after exit: put the user's pasteboard back now.
     if Thread.isMainThread { pasteboardRestore?.perform() } else { DispatchQueue.main.sync { pasteboardRestore?.perform() } }
     if Bundle.main.bundleIdentifier == daemonBundleID { unlink(daemonSocket.path) }
     exit(0)
 }
 
 func runDaemon() -> Never {
-    guard Bundle.main.bundleIdentifier == daemonBundleID else {
-        fputs("--daemon runs only from \(daemonBundle.path) (setup.py builds it).\n", stderr)
-        exit(1)
-    }
+    guard Bundle.main.bundleIdentifier == daemonBundleID else { fputs("--daemon runs only from \(daemonBundle.path) (setup.py builds it).\n", stderr); exit(1) }
     signal(SIGPIPE, SIG_IGN)
-    if let other = connectSocket(daemonSocket) {  // Another daemon answers already.
-        close(other)
-        exit(0)
-    }
+    if let other = connectSocket(daemonSocket) { close(other); exit(0) }
     try? FileManager.default.createDirectory(at: supportFolder, withIntermediateDirectories: true)
     unlink(daemonSocket.path)
     let server = socket(AF_UNIX, SOCK_STREAM, 0)
     guard withAddress(daemonSocket, { bind(server, $0, $1) }) == 0, listen(server, 16) == 0 else { exit(1) }
     chmod(daemonSocket.path, 0o600)
     let host = executablePath(of: getpid())
-    Thread.detachNewThread {
-        while true {
-            guard let client = acceptClient(server) else { continue }
-            Thread.detachNewThread { serve(client, host: host) }
-        }
-    }
-    // LCD windows promote the menu-bar daemon to a Dock application while they are open.
+    Thread.detachNewThread { while true { if let c = acceptClient(server) { Thread.detachNewThread { serve(c, host: host) } } } }
     NSApplication.shared.setActivationPolicy(.accessory)
-    if let path = Bundle.main.path(forResource: "AppIcon", ofType: "icns") {
-        NSApp.applicationIconImage = NSImage(contentsOfFile: path)
-    }
-    menuBar = MenuBar()
-    NSApp.delegate = menuBar
-    NSApplication.shared.run()
-    quitDaemon()
+    if let path = Bundle.main.path(forResource: "AppIcon", ofType: "icns") { NSApp.applicationIconImage = NSImage(contentsOfFile: path) }
+    menuBar = MenuBar(); NSApp.delegate = menuBar; NSApplication.shared.run(); quitDaemon()
 }
 
-/// One connection: control lines on this thread, requests one at a time on handleQueue.
 func serve(_ fd: Int32, host: String?) {
     if let peer = refusal(of: fd, host: host) {
-        _ = writeLine(fd, ["mac-cu": "hello", "error": "The mac-cu daemon refused \(peer): only mac-cu at " +
-                           "\(host ?? daemonBundle.path) may use it. Run setup.py again."])
-        close(fd)
-        return
+        _ = writeLine(fd, ["mac-cu": "hello", "error": "The mac-cu daemon refused \(peer): only mac-cu at \(host ?? daemonBundle.path) may use it. Run setup.py again."])
+        close(fd); return
     }
-    let connection = AgentSession(fd: fd)
-    connectionsLock.lock()
-    connections.append(connection)
-    connectionsLock.unlock()
+    let conn = AgentSession(fd: fd)
+    connectionsLock.withLock { connections.append(conn) }
     readLines(fd) { line in
-        guard let message = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return true }
-        switch message["mac-cu"] as? String {
+        guard let msg = parseJSONDict(line) else { return true }
+        switch msg.str("mac-cu") {
         case "hello":
-            connection.agent = message["agent"] as? String ?? "?"
-            connection.version = message["version"] as? String ?? ""
-            let identity = agentIdentity(hello: message, agent: connection.agent, peer: peerProcess(of: fd))
-            connectionsLock.lock()
-            connection.identity = identity
-            connectionsLock.unlock()
-            if identity.pid > 0 { CollaborationStore.standard.sessions(seen: identity, via: "mac-cu") }
-            connection.env = (message["env"] as? [String: String] ?? [:]).filter {
-                DecisionSettings.environmentNames.contains($0.key)
-            }
-            connection.write(["mac-cu": "hello", "version": bundleVersion])
-        case "quit":
-            quitDaemon()
+            conn.agent = msg.str("agent") ?? "?"; conn.version = msg.str("version") ?? ""
+            let id = agentIdentity(hello: msg, agent: conn.agent, peer: peerProcess(of: fd))
+            connectionsLock.withLock { conn.identity = id }
+            if id.pid > 0 { CollaborationStore.standard.sessions(seen: id, via: "mac-cu") }
+            conn.env = (msg["env"] as? [String: String] ?? [:]).filter { DecisionSettings.environmentNames.contains($0.key) }
+            conn.write(["mac-cu": "hello", "version": bundleVersion])
+        case "quit": quitDaemon()
         case "permissions":
             handleQueue.async {
-                currentSession = connection
-                defer { currentSession = nil }
-                let accessibility = requestAccessibility(), screenRecording = requestScreenRecording()
-                connection.write(["mac-cu": "permissions", "accessibility": accessibility, "screenRecording": screenRecording,
-                                  "text": (accessibility ? "The accessibility API is allowed." : accessibilityHelp) + "\n"
-                                      + (screenRecording ? "Screen Recording is allowed." : screenRecordingHelp)])
+                currentSession = conn; defer { currentSession = nil }
+                let ax = requestAccessibility(), sr = requestScreenRecording()
+                conn.write(["mac-cu": "permissions", "accessibility": ax, "screenRecording": sr,
+                            "text": (ax ? "The accessibility API is allowed." : accessibilityHelp) + "\n"
+                                + (sr ? "Screen Recording is allowed." : screenRecordingHelp)])
             }
-        case .some:
-            break
+        case .some: break
         case nil:
-            if message["method"] as? String == "notifications/cancelled" {
-                if let id = (message["params"] as? [String: Any])?["requestId"] { connection.cancelRequest(id) }
-                return true
+            if msg.str("method") == "notifications/cancelled" {
+                if let id = msg.dict("params")?["requestId"] { conn.cancelRequest(id) }; return true
             }
             handleQueue.async {
-                currentSession = connection
-                connection.beginRequest(message["id"])
-                defer { connection.endRequest(); currentSession = nil }
-                let params = message["params"] as? [String: Any] ?? [:]
-                if message["method"] as? String == "tools/call" {
-                    if let identity = connection.identity, identity.pid > 0 { CollaborationStore.standard.sessions(seen: identity, via: "mac-cu") }
-                    let arguments = params["arguments"] as? [String: Any] ?? [:]
-                    let target = ["app", "page", "engine", "device"].lazy.compactMap { arguments[$0] as? String }.first ?? ""
-                    connectionsLock.lock()
-                    connection.current = (params["name"] as? String ?? "", target, Date())
-                    connectionsLock.unlock()
+                currentSession = conn; conn.beginRequest(msg["id"]); defer { conn.endRequest(); currentSession = nil }
+                let params = msg.dict("params") ?? [:]
+                if msg.str("method") == "tools/call" {
+                    if let id = conn.identity, id.pid > 0 { CollaborationStore.standard.sessions(seen: id, via: "mac-cu") }
+                    let args = params.dict("arguments") ?? [:]
+                    let target = ["app", "page", "engine", "device"].lazy.compactMap { args.str($0) }.first ?? ""
+                    connectionsLock.withLock { conn.current = (params.str("name") ?? "", target, Date()) }
                     DispatchQueue.main.async { menuBar?.showBusy(true) }
                 }
-                if let reply = handle(message) { connection.write(reply) }
-                connectionsLock.lock()
-                connection.current = nil
-                connectionsLock.unlock()
+                if let reply = handle(msg) { conn.write(reply) }
+                connectionsLock.withLock { conn.current = nil }
                 DispatchQueue.main.async { menuBar?.showBusy(false) }
             }
         }
         return true
     }
-    connection.disconnect()
-    handleQueue.async {
-        endPhysicalXCTest(owner: connection.activityID)
-        releaseDesktopFocus(owner: connection)
-        desktopForgetAttempts(connection)
-    }
-    connectionsLock.lock()
-    connections.removeAll { $0 === connection }
-    connectionsLock.unlock()
-    handleQueue.async { close(fd) }  // After the requests of this connection that still wait.
+    conn.disconnect()
+    handleQueue.async { endPhysicalXCTest(owner: conn.activityID); releaseDesktopFocus(owner: conn); desktopForgetAttempts(conn) }
+    connectionsLock.withLock { connections.removeAll { $0 === conn } }
+    handleQueue.async { close(fd) }
 }
 
 // MARK: - The menu
@@ -245,476 +132,310 @@ let modeLabels = ["auto": "auto · 뒤에서 조작하고, 안 될 때만 앞으
                   "foreground": "foreground · 매번 앞으로 가져와 조작",
                   "glow": "glow · 빛과 포인터", "steps": "steps · 빛·포인터와 목표·단계", "off": "off · 표시 없음"]
 
+private func explicitSimulatorClaims() -> [String: String] { simulatorClaims(explicitOnly: true).mapValues { $0.0 } }
+private func makePrepBackend(_ task: SimulatorPreparationTask) -> SimulatorPreparationBackend {
+    SimulatorPreparationBackend(task: task, claims: explicitSimulatorClaims)
+}
+private func openSimulatorLCD(_ id: String, task: SimulatorPreparationTask) throws -> String {
+    try handleQueue.sync {
+        try task.checkCancellation()
+        guard simulatorClaims(explicitOnly: true)[id] == nil else {
+            throw SimulatorPreparationError("다른 세션이 사용 중입니다. 해당 세션에서 확인한 뒤 LCD를 여세요.")
+        }
+        let device = try bootedDevice(id)
+        return try simulatorWindowAction(device, active: activeScreen(of: device), close: false)
+    }
+}
+
 extension SimulatorPreparationWindow {
-    static let shared = SimulatorPreparationWindow(
-        backendFactory: { SimulatorPreparationBackend(task: $0, claims: { simulatorClaims(explicitOnly: true).mapValues { $0.0 } }) },
-        claims: { simulatorClaims(explicitOnly: true).mapValues { $0.0 } },
-        openLCD: { id, task in
-            try handleQueue.sync {
-                try task.checkCancellation()
-                guard simulatorClaims(explicitOnly: true)[id] == nil else { throw SimulatorPreparationError("다른 세션이 사용 중입니다. 해당 세션에서 확인한 뒤 LCD를 여세요.") }
-                let device = try bootedDevice(id)
-                return try simulatorWindowAction(device, active: activeScreen(of: device), close: false)
-            }
-        })
+    static let shared = SimulatorPreparationWindow(backendFactory: makePrepBackend, claims: explicitSimulatorClaims, openLCD: openSimulatorLCD)
+}
+extension SimulatorMenuLauncher {
+    static let shared = SimulatorMenuLauncher(
+        backendFactory: makePrepBackend, claims: explicitSimulatorClaims, openLCD: openSimulatorLCD,
+        isLCDOpen: { simulatorWindows[$0] != nil },
+        focusLCD: { if let open = simulatorWindows[$0] { bringSimulatorWindowToFront(open) } },
+        notify: { SimulatorBudgetWatch.shared.notify(title: $0, body: $1) },
+        refreshBoards: { SimulatorStatusBoard.shared.refresh(); SimulatorBudgetWatch.shared.refresh() })
+}
+
+private final class MenuAction {
+    let run: () -> Void, valid: (() -> Bool)?
+    init(_ run: @escaping () -> Void, valid: (() -> Bool)? = nil) { self.run = run; self.valid = valid }
 }
 
 final class MenuBar: NSObject, NSMenuDelegate, NSApplicationDelegate, NSMenuItemValidation {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-    let menu = NSMenu()
-    let lcdMenu = NSMenu(title: "LCD")
-    var updateTitle = "업데이트 확인…"
-    var newVersion: String?
-    private var busy = false
-    private var trackingMenu = false
+    let menu = NSMenu(), lcdMenu = NSMenu(title: "LCD"), launchSimulatorMenu = NSMenu(title: "시뮬레이터 실행")
+    var updateTitle = "업데이트 확인…", newVersion: String?
+    private var busy = false, trackingMenu = false
 
     override init() {
         super.init()
-        showBusy(false)
-        menu.delegate = self
-        item.menu = menu
-        lcdMenu.delegate = self
-        let main = NSMenu()
-        let application = NSMenu()
-        let settings = NSMenuItem(title: "설정…", action: #selector(showDecisionSettings), keyEquivalent: ",")
-        settings.target = self
-        application.addItem(settings)
-        let preparation = NSMenuItem(title: "시뮬레이터 관리…", action: #selector(manageSimulators), keyEquivalent: "")
-        preparation.target = self
-        application.addItem(preparation)
-        application.addItem(.separator())
-        let quit = NSMenuItem(title: "mac-cu 종료", action: #selector(quit), keyEquivalent: "q")
-        quit.target = self
-        application.addItem(quit)
-        let appItem = NSMenuItem(title: "mac-cu", action: nil, keyEquivalent: "")
-        appItem.submenu = application
-        main.addItem(appItem)
-        let edit = NSMenu(title: "편집")
-        for (title, selector, key) in [("실행 취소", "undo:", "z"), ("다시 실행", "redo:", "Z"),
-                                       ("오려두기", "cut:", "x"), ("복사", "copy:", "c"),
-                                       ("붙여넣기", "paste:", "v"), ("모두 선택", "selectAll:", "a")] {
-            let entry = NSMenuItem(title: title, action: #selector(editToolboxText(_:)), keyEquivalent: key.lowercased())
-            entry.keyEquivalentModifierMask = key == "Z" ? [.command, .shift] : [.command]
-            entry.target = self
-            entry.representedObject = selector
-            edit.addItem(entry)
+        showBusy(false); item.menu = menu; [menu, lcdMenu, launchSimulatorMenu].forEach { $0.delegate = self }
+        let main = NSMenu(), appMenu = NSMenu(), edit = NSMenu(title: "편집")
+        add(appMenu, "설정…", key: ",") { DecisionSettingsWindow.shared.show() }
+        add(appMenu, "시뮬레이터 관리…") { SimulatorPreparationWindow.shared.show(); SimulatorStatusBoard.shared.refresh() }
+        appMenu.addItem(.separator())
+        add(appMenu, "mac-cu 종료", key: "q") { quitDaemon() }
+        for (title, sel, key) in [("실행 취소", "undo:", "z"), ("다시 실행", "redo:", "Z"), ("오려두기", "cut:", "x"),
+                                  ("복사", "copy:", "c"), ("붙여넣기", "paste:", "v"), ("모두 선택", "selectAll:", "a")] {
+            add(edit, title, key: key.lowercased(), mods: key == "Z" ? [.command, .shift] : [.command],
+                valid: { NSApp.keyWindow?.firstResponder is NSTextView }) {
+                guard let ed = NSApp.keyWindow?.firstResponder as? NSTextView else { return }
+                if sel == "undo:" { ed.undoManager?.undo() } else if sel == "redo:" { ed.undoManager?.redo() }
+                else { NSApp.sendAction(NSSelectorFromString(sel), to: ed, from: nil) }
+            }
         }
-        let editItem = NSMenuItem(title: "편집", action: nil, keyEquivalent: "")
-        editItem.submenu = edit
-        main.addItem(editItem)
-        let lcdItem = NSMenuItem(title: "LCD", action: nil, keyEquivalent: "")
-        lcdItem.submenu = lcdMenu
-        main.addItem(lcdItem)
+        for (title, sub) in [("mac-cu", appMenu), ("편집", edit), ("LCD", lcdMenu)] { add(main, title, submenu: sub) }
         NSApp.mainMenu = main
-        SimulatorStatusBoard.shared.onChange = { [weak self] in
-            SimulatorStatusWindow.shared.redraw()
-            SimulatorPreparationWindow.shared.boardChanged()
-            self?.refreshWindowStatus()
+
+        let board = SimulatorStatusBoard.shared, watch = SimulatorBudgetWatch.shared, launcher = SimulatorMenuLauncher.shared
+        board.onChange = { [weak self] in SimulatorStatusWindow.shared.redraw(); SimulatorPreparationWindow.shared.boardChanged(); self?.refreshWindowStatus() }
+        board.isShown = { [weak self] in self?.trackingMenu == true || !simulatorWindows.isEmpty || SimulatorStatusWindow.shared.isVisible || SimulatorPreparationWindow.shared.isVisible }
+        board.start()
+        watch.onChange = { [weak self] in self?.refreshWindowStatus() }; watch.start()
+        launcher.onStateChange = { [weak self] initial in guard let self else { return }; self.refreshWindowStatus(); if initial && self.trackingMenu { self.updateLaunchSimulatorMenu() } }
+        launcher.refreshInventory()
+
+        let obs = { (c: NotificationCenter, o: Any?, ns: [Notification.Name]) in
+            ns.forEach { c.addObserver(self, selector: #selector(self.windowStatusChanged), name: $0, object: o) }
         }
-        SimulatorStatusBoard.shared.isShown = { [weak self] in
-            self?.trackingMenu == true || !simulatorWindows.isEmpty || SimulatorStatusWindow.shared.isVisible ||
-                SimulatorPreparationWindow.shared.isVisible
-        }
-        SimulatorStatusBoard.shared.start()
-        SimulatorBudgetWatch.shared.onChange = { [weak self] in self?.refreshWindowStatus() }
-        SimulatorBudgetWatch.shared.start()
-        for name in [NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification,
-                     NSApplication.didHideNotification, NSApplication.didUnhideNotification] {
-            NotificationCenter.default.addObserver(self, selector: #selector(windowStatusChanged), name: name, object: NSApp)
-        }
-        NotificationCenter.default.addObserver(self, selector: #selector(windowStatusChanged), name: NSApplication.didChangeScreenParametersNotification, object: nil)
-        for name in [NSWorkspace.didActivateApplicationNotification, NSWorkspace.activeSpaceDidChangeNotification] {
-            NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(windowStatusChanged), name: name, object: nil)
-        }
+        obs(NotificationCenter.default, NSApp, [NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification,
+                                                NSApplication.didHideNotification, NSApplication.didUnhideNotification])
+        obs(NotificationCenter.default, nil, [NSApplication.didChangeScreenParametersNotification])
+        obs(NSWorkspace.shared.notificationCenter, nil, [NSWorkspace.didActivateApplicationNotification, NSWorkspace.activeSpaceDidChangeNotification])
     }
 
-    func showBusy(_ busy: Bool) {
-        self.busy = busy
-        refreshWindowStatus()
+    private func add(_ target: NSMenu, _ title: String, key: String = "", mods: NSEvent.ModifierFlags? = nil,
+                     state: NSControl.StateValue = .off, enabled: Bool = true, indent: Int = 0,
+                     submenu: NSMenu? = nil, _ work: (() -> Void)? = nil) {
+        addValidated(target, title, key: key, mods: mods, state: state, enabled: enabled, indent: indent, submenu: submenu, valid: nil, work)
     }
+    private func add(_ target: NSMenu, _ title: String, key: String = "", mods: NSEvent.ModifierFlags? = nil,
+                     state: NSControl.StateValue = .off, enabled: Bool = true, indent: Int = 0,
+                     submenu: NSMenu? = nil, valid: @escaping () -> Bool, _ work: @escaping () -> Void) {
+        addValidated(target, title, key: key, mods: mods, state: state, enabled: enabled, indent: indent, submenu: submenu, valid: valid, work)
+    }
+    private func addValidated(_ target: NSMenu, _ title: String, key: String, mods: NSEvent.ModifierFlags?,
+                              state: NSControl.StateValue, enabled: Bool, indent: Int,
+                              submenu: NSMenu?, valid: (() -> Bool)?, _ work: (() -> Void)?) {
+        let entry = makeMenuItem(title, action: work != nil ? #selector(runMenuAction(_:)) : nil, target: work != nil ? self : nil,
+                                 key: key, rep: work.map { MenuAction($0, valid: valid) }, state: state, enabled: enabled)
+        if let mods { entry.keyEquivalentModifierMask = mods }
+        entry.indentationLevel = indent; entry.submenu = submenu; target.addItem(entry)
+    }
+    private func addLabels(_ target: NSMenu, _ lines: [String]) { lines.forEach { target.addItem(makeMenuItem($0, enabled: false)) } }
+    @objc private func runMenuAction(_ s: NSMenuItem) { (s.representedObject as? MenuAction)?.run() }
+    func validateMenuItem(_ item: NSMenuItem) -> Bool { (item.representedObject as? MenuAction)?.valid?() ?? true }
+    func showBusy(_ busy: Bool) { self.busy = busy; refreshWindowStatus() }
 
     func refreshWindowStatus() {
-        let name = busy ? "rectangle.and.hand.point.up.left.filled" : "rectangle.and.hand.point.up.left"
-        item.button?.image = NSImage(systemSymbolName: name, accessibilityDescription: "mac-cu")
+        let sym = busy ? "rectangle.and.hand.point.up.left.filled" : "rectangle.and.hand.point.up.left"
+        item.button?.image = NSImage(systemSymbolName: sym, accessibilityDescription: "mac-cu")
         item.button?.imagePosition = .imageLeft
         let windows = simulatorWindows.values.sorted { $0.window.title < $1.window.title }
         SimulatorPreviewStacks.shared.update()
-        let background = windows.filter { simulatorWindowVisibility($0.window) != .foreground }.count
-        let budget = SimulatorBudgetWatch.shared.snapshot
-        let lcd = windows.count == 1 ? " LCD · \(simulatorWindowVisibility(windows[0].window).rawValue)" :
-            windows.isEmpty ? "" : " LCD \(windows.count) · 배경 \(background)"
-        // Over the limit: the count stays in the menu bar until it is back inside.
-        item.button?.title = lcd + (budget.isOver ? " ⚠ 시뮬레이터 \(budget.count.total)/\(budget.limits.total)" : "")
-        item.button?.toolTip = (["mac-cu \(bundleVersion)"] + (budget.isOver ? [budget.summary] : []) + windows.map {
-            "\($0.window.title) · \(simulatorWindowVisibility($0.window).rawValue)"
-        }).joined(separator: "\n")
+        let bg = windows.filter { simulatorWindowVisibility($0.window) != .foreground }.count
+        let budget = SimulatorBudgetWatch.shared.snapshot, launching = SimulatorMenuLauncher.shared.activeLaunch
+        let lcd = windows.count == 1 ? " LCD · \(simulatorWindowVisibility(windows[0].window).rawValue)"
+            : windows.isEmpty ? "" : " LCD \(windows.count) · 배경 \(bg)"
+        item.button?.title = lcd + (launching != nil ? " · 시뮬레이터 실행 중…" : "")
+            + (budget.isOver ? " ⚠ 시뮬레이터 \(budget.count.total)/\(budget.limits.total)" : "")
+        item.button?.toolTip = (["mac-cu \(bundleVersion)"] + (launching.map { ["시뮬레이터 실행 중: \($0.name)"] } ?? [])
+            + (budget.isOver ? [budget.summary] : [])
+            + windows.map { "\($0.window.title) · \(simulatorWindowVisibility($0.window).rawValue)" }).joined(separator: "\n")
         if !trackingMenu { updateLCDMenu() }
     }
 
-    @objc func windowStatusChanged(_ notification: Notification) {
-        DispatchQueue.main.async { [weak self] in self?.refreshWindowStatus() }
-    }
-
+    @objc func windowStatusChanged(_ n: Notification) { DispatchQueue.main.async { [weak self] in self?.refreshWindowStatus() } }
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply { quitDaemon() }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        let open = recentSimulatorWindowID.flatMap { simulatorWindows[$0] } ?? simulatorWindows.values.first
-        if let open { bringSimulatorWindowToFront(open) }
+        if let open = recentSimulatorWindowID.flatMap({ simulatorWindows[$0] }) ?? simulatorWindows.values.first { bringSimulatorWindowToFront(open) }
         return false
     }
 
-    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply { quitDaemon() }
-
     func menuNeedsUpdate(_ menu: NSMenu) {
         if menu === lcdMenu { updateLCDMenu(); return }
+        if menu === launchSimulatorMenu { updateLaunchSimulatorMenu(); return }
         menu.removeAllItems()
-        menu.addItem(label("mac-cu \(bundleVersion)"))
-        let settings = NSMenuItem(title: "설정…", action: #selector(showDecisionSettings), keyEquivalent: ",")
-        settings.target = self
-        menu.addItem(settings)
-        if !simulatorWindows.isEmpty {
-            menu.addItem(.separator())
-            appendLCDItems(to: menu)
-        }
-        connectionsLock.lock()
-        let sessions = connections.map { ($0.identity?.label ?? $0.agent, $0.current) }
-        connectionsLock.unlock()
-        if sessions.isEmpty { menu.addItem(label("연결된 세션 없음")) }
-        for (agent, current) in sessions {
-            guard let current else {
-                menu.addItem(label("\(agent) · 대기"))
-                continue
-            }
-            let elapsed = String(format: "경과 %.1f초", Date().timeIntervalSince(current.started))
-            menu.addItem(label([agent, toolNames[current.tool] ?? current.tool, current.target, elapsed].filter { !$0.isEmpty }.joined(separator: " · ")))
-        }
+        addLabels(menu, ["mac-cu \(bundleVersion)"])
+        add(menu, "설정…", key: ",") { DecisionSettingsWindow.shared.show() }
+        if !simulatorWindows.isEmpty { menu.addItem(.separator()); appendLCDItems(to: menu) }
+        let sessions = connectionsLock.withLock { connections.map { ($0.identity?.label ?? $0.agent, $0.current) } }
+        addLabels(menu, sessions.isEmpty ? ["연결된 세션 없음"] : sessions.map { agent, cur in
+            guard let cur else { return "\(agent) · 대기" }
+            let elapsed = String(format: "경과 %.1f초", Date().timeIntervalSince(cur.started))
+            return [agent, toolNames[cur.tool] ?? cur.tool, cur.target, elapsed].filter { !$0.isEmpty }.joined(separator: " · ")
+        })
         menu.addItem(.separator())
-        let simulators = SimulatorStatusBoard.shared.statuses
-        let budget = SimulatorBudgetWatch.shared.snapshot
-        menu.addItem(label(budget.summary))
-        for status in simulators { menu.addItem(label("  " + status.line)) }
-        let names = Dictionary(simulators.map { ($0.udid.uppercased(), $0.name) }, uniquingKeysWith: { first, _ in first })
-        for request in CollaborationStore.standard.state().requests where request.declined.isEmpty {
-            menu.addItem(label("  요청: \(request.label) → \(names[request.udid] ?? request.udid)"))
-        }
-        for device in budget.devices where device.previews { menu.addItem(label("  \(device.name) · Xcode Previews")) }
-        for event in SimulatorBudgetWatch.shared.recentEvents { menu.addItem(label("  " + event)) }
+        let sims = SimulatorStatusBoard.shared.statuses, budget = SimulatorBudgetWatch.shared.snapshot
+        let names = Dictionary(sims.map { ($0.udid.uppercased(), $0.name) }, uniquingKeysWith: { first, _ in first })
+        addLabels(menu, [budget.summary] + sims.map { "  " + $0.line }
+            + CollaborationStore.standard.state().requests.filter(\.declined.isEmpty).map { "  요청: \($0.label) → \(names[$0.udid] ?? $0.udid)" }
+            + budget.devices.filter(\.previews).map { "  \($0.name) · Xcode Previews" }
+            + SimulatorBudgetWatch.shared.recentEvents.map { "  " + $0 })
         if budget.isOver, !budget.unowned.isEmpty {
-            let stop = NSMenuItem(title: "쓰는 곳 없는 기기 \(budget.unowned.count)대 지금 종료", action: #selector(shutDownUnownedSimulators), keyEquivalent: "")
-            stop.target = self
-            menu.addItem(stop)
+            add(menu, "쓰는 곳 없는 기기 \(budget.unowned.count)대 지금 종료") { SimulatorBudgetWatch.shared.shutDownUnowned() }
         }
+        let launcher = SimulatorMenuLauncher.shared
+        if let active = launcher.activeLaunch {
+            addLabels(menu, ["  실행 중: \(active.name)…"])
+            add(menu, "시뮬레이터 실행 취소") { SimulatorMenuLauncher.shared.cancelLaunch() }
+        } else if let error = launcher.lastLaunchError { addLabels(menu, ["  실행 실패: \(error)"]) }
+        add(menu, "시뮬레이터 실행", submenu: launchSimulatorMenu)
         menu.addItem(simulatorLimitMenu(budget))
-        let preparation = NSMenuItem(title: "시뮬레이터 관리…", action: #selector(manageSimulators), keyEquivalent: "")
-        preparation.target = self
-        menu.addItem(preparation)
-        let window = NSMenuItem(title: "시뮬레이터 상태 창 열기…", action: #selector(showSimulators), keyEquivalent: "")
-        window.target = self
-        menu.addItem(window)
+        add(menu, "시뮬레이터 관리…") { SimulatorPreparationWindow.shared.show(); SimulatorStatusBoard.shared.refresh() }
+        add(menu, "시뮬레이터 상태 창 열기…") { SimulatorStatusWindow.shared.show() }
         menu.addItem(.separator())
-        for permission in [Permission.accessibility, .screenRecording] {
-            let granted = permission.isGranted
-            let name = permission == .accessibility ? "손쉬운 사용" : "화면 기록"
-            let entry = NSMenuItem(title: "\(name) \(granted ? "✓" : "✗")", action: granted ? nil : #selector(guide(_:)), keyEquivalent: "")
-            entry.target = self
-            entry.representedObject = permission.rawValue
-            menu.addItem(entry)
+        for p in [Permission.accessibility, .screenRecording] {
+            let ok = p.isGranted, name = p == .accessibility ? "손쉬운 사용" : "화면 기록"
+            add(menu, "\(name) \(ok ? "✓" : "✗")", ok ? nil : { showPermissionGuide(p) })
         }
         menu.addItem(.separator())
         let current = modes()
         for choice in modeChoices {
-            let submenu = NSMenu()
-            for value in choice.values {
-                let entry = NSMenuItem(title: modeLabels[value] ?? value, action: #selector(setMode(_:)), keyEquivalent: "")
-                entry.target = self
-                entry.representedObject = "\(choice.name)=\(value)"
-                entry.state = current[choice.name] == value ? .on : .off
-                submenu.addItem(entry)
+            let sub = NSMenu()
+            for v in choice.values {
+                add(sub, modeLabels[v] ?? v, state: current[choice.name] == v ? .on : .off) { var m = modes(); m[choice.name] = v; _ = saveModes(m) }
             }
-            let entry = NSMenuItem(title: modeNames[choice.name] ?? choice.name, action: nil, keyEquivalent: "")
-            entry.submenu = submenu
-            menu.addItem(entry)
+            add(menu, modeNames[choice.name] ?? choice.name, submenu: sub)
         }
         menu.addItem(.separator())
-        let update = NSMenuItem(title: newVersion.map { "\($0)으로 업데이트" } ?? updateTitle,
-                                action: newVersion == nil ? #selector(checkUpdate) : #selector(runUpdate), keyEquivalent: "")
-        update.target = self
-        menu.addItem(update)
-        let quit = NSMenuItem(title: "종료", action: #selector(quit), keyEquivalent: "")
-        quit.target = self
-        menu.addItem(quit)
+        add(menu, newVersion.map { "\($0)으로 업데이트" } ?? updateTitle) { showUpdateGuidance() }
+        add(menu, "종료") { quitDaemon() }
     }
 
-    func menuWillOpen(_ menu: NSMenu) { trackingMenu = true; SimulatorStatusBoard.shared.refresh(); SimulatorBudgetWatch.shared.refresh() }
-    func menuDidClose(_ menu: NSMenu) { trackingMenu = false; refreshWindowStatus() }
+    func menuWillOpen(_ menu: NSMenu) {
+        guard menu === self.menu else { return }
+        trackingMenu = true; SimulatorStatusBoard.shared.refresh(); SimulatorBudgetWatch.shared.refresh(); SimulatorMenuLauncher.shared.refreshInventory()
+    }
+    func menuDidClose(_ menu: NSMenu) { guard menu === self.menu else { return }; trackingMenu = false; refreshWindowStatus() }
+
+    func updateLaunchSimulatorMenu() {
+        launchSimulatorMenu.removeAllItems()
+        let launcher = SimulatorMenuLauncher.shared, claims = explicitSimulatorClaims(), groups = SimulatorMenuLauncher.groups(from: launcher.inventory)
+        if !launcher.hasLoaded && launcher.isRefreshing { addLabels(launchSimulatorMenu, ["시뮬레이터 목록을 읽는 중…"]) }
+        else if groups.isEmpty { addLabels(launchSimulatorMenu, [launcher.lastRefreshError.map { "목록 읽기 실패: \($0)" } ?? "사용 가능한 시뮬레이터 없음"]) }
+        else {
+            let addDevices: ([PreparedSimulatorDevice], NSMenu) -> Void = { devices, target in
+                for d in devices {
+                    let openLCD = simulatorWindows[d.id] != nil, launching = launcher.activeLaunch?.id == d.id, claim = claims[d.id]
+                    let ok = SimulatorMenuLauncher.canLaunch(d, openLCD: openLCD, launching: launching, claim: claim, busy: launcher.activeLaunch != nil)
+                    let title = SimulatorMenuLauncher.deviceMenuTitle(d, openLCD: openLCD, launching: launching, claim: claim)
+                    self.add(target, title, state: (openLCD || d.booted) ? .on : .off, enabled: ok,
+                             ok ? { SimulatorMenuLauncher.shared.launch(deviceID: d.id, deviceName: d.name) } : nil)
+                }
+            }
+            if groups.count == 1, let only = groups.first { addLabels(launchSimulatorMenu, [only.title]); addDevices(only.devices, launchSimulatorMenu) }
+            else { for g in groups { let sub = NSMenu(title: g.title); addDevices(g.devices, sub); add(launchSimulatorMenu, "\(g.title) (\(g.devices.count)대)", submenu: sub) } }
+        }
+        launchSimulatorMenu.addItem(.separator())
+        add(launchSimulatorMenu, launcher.isRefreshing ? "목록 새로고침 중…" : "목록 새로고침",
+            launcher.isRefreshing ? nil : { SimulatorMenuLauncher.shared.refreshInventory(force: true) })
+    }
 
     func updateLCDMenu() {
         lcdMenu.removeAllItems()
-        if simulatorWindows.isEmpty { lcdMenu.addItem(label("열린 LCD 창 없음")) }
-        else { appendLCDItems(to: lcdMenu) }
+        if simulatorWindows.isEmpty { addLabels(lcdMenu, ["열린 LCD 창 없음"]) } else { appendLCDItems(to: lcdMenu) }
     }
 
-    func appendLCDItems(to menu: NSMenu) {
+    func appendLCDItems(to targetMenu: NSMenu) {
         let windows = simulatorWindows.values.sorted { $0.window.title < $1.window.title }
-        menu.addItem(label("LCD 창 \(windows.count)개"))
+        addLabels(targetMenu, ["LCD 창 \(windows.count)개"])
         let recent = recentSimulatorWindowID.flatMap { simulatorWindows[$0]?.id } ?? windows.first?.id
         for open in windows {
-            let visibility = simulatorWindowVisibility(open.window)
-            let entry = NSMenuItem(title: "\(open.window.title) · \(visibility.rawValue)", action: #selector(showLCD(_:)), keyEquivalent: "")
-            entry.target = self
-            entry.representedObject = open.id
-            entry.state = visibility == .foreground ? .on : .off
-            menu.addItem(entry)
-            let panel = open.preview?.panel
-            let needsPreview = open.needsPreview
+            let id = open.id, vis = simulatorWindowVisibility(open.window), needsPreview = open.needsPreview
+            add(targetMenu, "\(open.window.title) · \(vis.rawValue)", state: vis == .foreground ? .on : .off) {
+                if let w = simulatorWindows[id] { bringSimulatorWindowToFront(w) }
+            }
             let state = SimulatorPreviewWindow.isHiddenByUser ? "설정으로 숨김" : !needsPreview ? "숨김 (LCD 보임)" :
                 open.preview?.dismissed == true ? "개별 숨김" : open.preview?.isCollapsed == true ? "접힘 (+N)" :
-                panel.map { $0.isVisible || $0.isMiniaturized ? simulatorWindowVisibility($0).rawValue : "닫힘" } ?? "자동 표시"
-            let preview = NSMenuItem(title: "프리뷰 · \(state)", action: #selector(showLCDPreview(_:)), keyEquivalent: "")
-            preview.target = self
-            preview.representedObject = open.id
-            preview.indentationLevel = 1
-            preview.isEnabled = needsPreview && !SimulatorPreviewWindow.isHiddenByUser
-            if menu === lcdMenu && open.id == recent {
-                preview.keyEquivalent = "p"
-                preview.keyEquivalentModifierMask = [.command, .shift]
-            }
-            menu.addItem(preview)
-            let tools = NSMenuItem(title: "도구 표시", action: #selector(toggleLCDTools(_:)), keyEquivalent: "")
-            tools.target = self
-            tools.representedObject = open.id
-            tools.state = open.content.toolsVisible ? .on : .off
-            tools.indentationLevel = 1
-            if menu === lcdMenu && open.id == recent {
-                tools.keyEquivalent = "t"
-                tools.keyEquivalentModifierMask = [.command, .shift]
-            }
-            menu.addItem(tools)
-            let device = NSMenuItem(title: "기기 메뉴", action: nil, keyEquivalent: "")
-            device.submenu = open.deviceMenu()
-            device.indentationLevel = 1
-            menu.addItem(device)
+                (open.preview?.panel).map { $0.isVisible || $0.isMiniaturized ? simulatorWindowVisibility($0).rawValue : "닫힘" } ?? "자동 표시"
+            let sc = targetMenu === lcdMenu && id == recent
+            add(targetMenu, "프리뷰 · \(state)", key: sc ? "p" : "", mods: sc ? [.command, .shift] : nil,
+                enabled: needsPreview && !SimulatorPreviewWindow.isHiddenByUser, indent: 1,
+                valid: { simulatorWindows[id].map { $0.needsPreview && !SimulatorPreviewWindow.isHiddenByUser } ?? false }) { simulatorWindows[id]?.showPreview() }
+            add(targetMenu, "도구 표시", key: sc ? "t" : "", mods: sc ? [.command, .shift] : nil,
+                state: open.content.toolsVisible ? .on : .off, indent: 1) { simulatorWindows[id]?.toggleToolbox() }
+            add(targetMenu, "기기 메뉴", indent: 1, submenu: open.deviceMenu())
         }
-        let opacity = NSMenuItem(title: "프리뷰 불투명도", action: nil, keyEquivalent: "")
-        opacity.submenu = SimulatorPreviewWindow.opacityMenu()
-        menu.addItem(opacity)
-        menu.addItem(SimulatorPreviewWindow.hiddenMenuItem())
-        let arrange = NSMenuItem(title: "프리뷰 전체 정렬", action: #selector(arrangePreviews), keyEquivalent: "")
-        arrange.target = self
-        menu.addItem(arrange)
+        add(targetMenu, "프리뷰 불투명도", submenu: SimulatorPreviewWindow.opacityMenu())
+        targetMenu.addItem(SimulatorPreviewWindow.hiddenMenuItem())
+        add(targetMenu, "프리뷰 전체 정렬") { [weak self] in SimulatorPreviewStacks.shared.arrangeAll(); self?.refreshWindowStatus() }
     }
 
-    func label(_ title: String) -> NSMenuItem {
-        let entry = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-        entry.isEnabled = false
-        return entry
-    }
-
-    @objc func showSimulators() { SimulatorStatusWindow.shared.show() }
-
-    /// "시뮬레이터 동시 실행 제한": automatic (from memory and free disk) or a number, and the automatic shutdown.
     func simulatorLimitMenu(_ budget: SimulatorBudgetSnapshot) -> NSMenuItem {
-        let submenu = NSMenu()
-        let limits = budget.limits
-        let disk = limits.freeDiskGiB.map { ", 디스크 여유 \($0)GB" } ?? ""
-        let automatic = NSMenuItem(title: "자동: \(limits.automaticTotal)대 (메모리 \(limits.memoryGiB)GB\(disk))", action: #selector(setSimulatorLimit(_:)), keyEquivalent: "")
-        automatic.target = self
-        automatic.representedObject = 0
-        automatic.state = limits.automatic ? .on : .off
-        submenu.addItem(automatic)
-        for total in 1...8 {
-            let entry = NSMenuItem(title: "\(total)대", action: #selector(setSimulatorLimit(_:)), keyEquivalent: "")
-            entry.target = self
-            entry.representedObject = total
-            entry.state = !limits.automatic && limits.total == total ? .on : .off
-            submenu.addItem(entry)
+        let sub = NSMenu(), limits = budget.limits, disk = limits.freeDiskGiB.map { ", 디스크 여유 \($0)GB" } ?? ""
+        add(sub, "자동: \(limits.automaticTotal)대 (메모리 \(limits.memoryGiB)GB\(disk))", state: limits.automatic ? .on : .off) {
+            SimulatorBudgetWatch.shared.update { $0.manualTotal = nil }
         }
-        submenu.addItem(.separator())
-        submenu.addItem(label("기본 세트는 \(limits.defaultSet)대까지 (Xcode Previews 한 자리)"))
-        let shutdown = NSMenuItem(title: "제한을 넘으면 \(budget.config.idleMinutes)분 동안 쓰는 곳 없는 기기 자동 종료", action: #selector(toggleSimulatorAutoShutdown), keyEquivalent: "")
-        shutdown.target = self
-        shutdown.state = budget.config.autoShutdown ? .on : .off
-        submenu.addItem(shutdown)
-        let entry = NSMenuItem(title: "시뮬레이터 동시 실행 제한", action: nil, keyEquivalent: "")
-        entry.submenu = submenu
-        return entry
+        for n in 1...8 { add(sub, "\(n)대", state: !limits.automatic && limits.total == n ? .on : .off) { SimulatorBudgetWatch.shared.update { $0.manualTotal = n } } }
+        sub.addItem(.separator())
+        addLabels(sub, ["기본 세트는 \(limits.defaultSet)대까지 (Xcode Previews 한 자리)"])
+        add(sub, "제한을 넘으면 \(budget.config.idleMinutes)분 동안 쓰는 곳 없는 기기 자동 종료",
+            state: budget.config.autoShutdown ? .on : .off) { SimulatorBudgetWatch.shared.update { $0.autoShutdown.toggle() } }
+        let entry = makeMenuItem("시뮬레이터 동시 실행 제한"); entry.submenu = sub; return entry
     }
-
-    @objc func setSimulatorLimit(_ sender: NSMenuItem) {
-        let total = sender.representedObject as? Int ?? 0
-        SimulatorBudgetWatch.shared.update { $0.manualTotal = total > 0 ? total : nil }
-    }
-
-    @objc func toggleSimulatorAutoShutdown() { SimulatorBudgetWatch.shared.update { $0.autoShutdown.toggle() } }
-
-    @objc func shutDownUnownedSimulators() { SimulatorBudgetWatch.shared.shutDownUnowned() }
-    @objc func manageSimulators() { SimulatorPreparationWindow.shared.show(); SimulatorStatusBoard.shared.refresh() }
-
-    @objc func showDecisionSettings() {
-        // Menu actions have no requesting MCP session. Never reuse the last client's key.
-        DecisionSettingsWindow.shared.show()
-    }
-
-    @objc func showLCD(_ sender: NSMenuItem) {
-        if let id = sender.representedObject as? String, let open = simulatorWindows[id] { bringSimulatorWindowToFront(open) }
-    }
-
-    @objc func showLCDPreview(_ sender: NSMenuItem) {
-        if let id = sender.representedObject as? String { simulatorWindows[id]?.showPreview() }
-    }
-
-    @objc func toggleLCDTools(_ sender: NSMenuItem) {
-        if let id = sender.representedObject as? String { simulatorWindows[id]?.toggleToolbox() }
-    }
-
-    @objc func arrangePreviews() {
-        SimulatorPreviewStacks.shared.arrangeAll()
-        refreshWindowStatus()
-    }
-
-    func validateMenuItem(_ item: NSMenuItem) -> Bool {
-        if item.action == #selector(editToolboxText(_:)) { return NSApp.keyWindow?.firstResponder is NSTextView }
-        guard item.action == #selector(showLCDPreview(_:)) else { return true }
-        guard let id = item.representedObject as? String, let open = simulatorWindows[id] else { return false }
-        return open.needsPreview && !SimulatorPreviewWindow.isHiddenByUser
-    }
-
-    @objc func editToolboxText(_ sender: NSMenuItem) {
-        guard let editor = NSApp.keyWindow?.firstResponder as? NSTextView,
-              let action = sender.representedObject as? String else { return }
-        if action == "undo:" { editor.undoManager?.undo() }
-        else if action == "redo:" { editor.undoManager?.redo() }
-        else { NSApp.sendAction(NSSelectorFromString(action), to: editor, from: sender) }
-    }
-
-    @objc func guide(_ sender: NSMenuItem) {
-        if let permission = Permission(rawValue: sender.representedObject as? String ?? "") { showPermissionGuide(permission) }
-    }
-
-    @objc func setMode(_ sender: NSMenuItem) {
-        let parts = (sender.representedObject as? String ?? "").split(separator: "=").map(String.init)
-        guard parts.count == 2 else { return }
-        var current = modes()
-        current[parts[0]] = parts[1]
-        _ = saveModes(current)
-    }
-
-    /// This distribution leaves Plugin updates to the selected host and installed setup script.
-    @objc func checkUpdate() { showUpdateGuidance() }
-    @objc func runUpdate() { showUpdateGuidance() }
-
-    @objc func quit() { quitDaemon() }
 }
 
-/// Explain manual updates without mutating a different marketplace or installation.
 func showUpdateGuidance() {
     NSApplication.shared.setActivationPolicy(.accessory)
     let alert = NSAlert()
     alert.messageText = "mac-cu 수동 업데이트"
     alert.informativeText = "호스트에서 mac-computer-use@mac-pilot을 업데이트한 뒤, 설치된 스킬의 scripts/setup.py --agent codex (또는 claude)를 다시 실행하고 새 세션을 시작하세요."
-    NSApp.activate(ignoringOtherApps: true)
-    alert.runModal()
+    NSApp.activate(ignoringOtherApps: true); alert.runModal()
 }
-
-func runUpdateCommand() -> Never {
-    showUpdateGuidance()
-    exit(0)
-}
+func runUpdateCommand() -> Never { showUpdateGuidance(); exit(0) }
 
 // MARK: - Client
 
-/// -n: a new instance even when a guide or dialog of the same app runs (Launch Services counts those as the app);
-/// a second daemon sees the first one's socket and exits at once.
 func openDaemon() {
-    let open = Process()
-    open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-    open.arguments = ["-g", "-n", "-a", daemonBundle.path, "--args", "--daemon"]
-    open.standardOutput = FileHandle.nullDevice
-    open.standardError = FileHandle.nullDevice
-    try? open.run()
-    open.waitUntilExit()
+    let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+    p.arguments = ["-g", "-n", "-a", daemonBundle.path, "--args", "--daemon"]
+    p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice; try? p.run(); p.waitUntilExit()
 }
+func stopDaemon(_ fd: Int32) { _ = writeLine(fd, ["mac-cu": "quit"]); readLines(fd) { _ in true }; close(fd) }
 
-/// Asks the daemon on fd to quit and waits until it has closed the socket (it removes the socket file first).
-func stopDaemon(_ fd: Int32) {
-    _ = writeLine(fd, ["mac-cu": "quit"])
-    readLines(fd) { _ in true }
-    close(fd)
-}
-
-/// Connects and says hello. Starts the daemon when it does not run, and replaces an older one (after a plugin
-/// update, until the next call). Returns nil with the reason on stderr.
 func connectDaemon(hello: [String: Any]) -> Int32? {
     for attempt in 0..<2 {
         var fd = connectSocket(daemonSocket)
-        if fd == nil {
-            openDaemon()
-            for _ in 0..<50 where fd == nil {
-                usleep(100_000)
-                fd = connectSocket(daemonSocket)
-            }
-        }
-        guard let fd else {
-            fputs("mac-cu.app did not start from \(daemonBundle.path). Run setup.py.\n", stderr)
-            return nil
-        }
-        guard let reply = exchange(fd, hello) else {
-            close(fd)
-            fputs("The mac-cu daemon did not answer.\n", stderr)
-            return nil
-        }
-        if let error = reply["error"] as? String {
-            close(fd)
-            fputs(error + "\n", stderr)
-            return nil
-        }
-        if attempt == 1 || !isNewer(bundleVersion, than: reply["version"] as? String ?? "0") { return fd }
+        if fd == nil { openDaemon(); for _ in 0..<50 where fd == nil { usleep(100_000); fd = connectSocket(daemonSocket) } }
+        guard let fd else { fputs("mac-cu.app did not start from \(daemonBundle.path). Run setup.py.\n", stderr); return nil }
+        guard let reply = exchange(fd, hello) else { close(fd); fputs("The mac-cu daemon did not answer.\n", stderr); return nil }
+        if let error = reply.str("error") { close(fd); fputs(error + "\n", stderr); return nil }
+        if attempt == 1 || !isNewer(bundleVersion, than: reply.str("version") ?? "0") { return fd }
         stopDaemon(fd)
     }
     return nil
 }
 
-/// The MCP stdio server that the agent starts: lines go to the daemon and its lines come back.
 func runClient() -> Never {
     signal(SIGPIPE, SIG_IGN)
     let installedPath = daemonBundle.appendingPathComponent("Contents/MacOS/mac-cu").path
-    let startedFromInstallation = executablePath(of: getpid()) == installedPath
-    let apps = parentApps()
+    let startedFromInstallation = executablePath(of: getpid()) == installedPath, apps = parentApps()
     let agent = (apps.first(where: hasIcon) ?? apps.first).map { $0.deletingPathExtension().lastPathComponent } ?? "terminal"
     let env = ProcessInfo.processInfo.environment.filter { DecisionSettings.environmentNames.contains($0.key) }
-    let identity = AgentIdentity.detect(environment: ProcessInfo.processInfo.environment,
-                                        directory: FileManager.default.currentDirectoryPath, parent: getppid(), fallbackAgent: agent)
+    let identity = AgentIdentity.detect(environment: ProcessInfo.processInfo.environment, directory: FileManager.default.currentDirectoryPath, parent: getppid(), fallbackAgent: agent)
     let hello: [String: Any] = ["mac-cu": "hello", "version": bundleVersion, "agent": agent, "env": env, "identity": identity.json]
-    let lock = NSLock()
-    var socket: Int32?
+    let lock = NSLock(); var sock: Int32?
     func connection() -> Int32? {
-        lock.lock()
-        defer { lock.unlock() }
-        if let socket { return socket }
-        guard let fd = connectDaemon(hello: hello) else { return nil }
-        socket = fd
-        Thread.detachNewThread {
-            readLines(fd) { line in
-                FileHandle.standardOutput.write(line + Data([0x0a]))
-                return true
+        lock.withLock {
+            if let sock { return sock }
+            guard let fd = connectDaemon(hello: hello) else { return nil }
+            sock = fd
+            Thread.detachNewThread {
+                readLines(fd) { FileHandle.standardOutput.write($0 + Data([0x0a])); return true }
+                lock.withLock { if sock == fd { sock = nil } }; close(fd)
             }
-            lock.lock()
-            if socket == fd { socket = nil }  // The daemon quit: the next line connects again.
-            lock.unlock()
-            close(fd)
+            return fd
         }
-        return fd
     }
     func checkInstallationBeforeRead() {
         var input = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
         while poll(&input, 1, -1) < 0 && errno == EINTR {}
-        guard input.revents & Int16(POLLIN) != 0, startedFromInstallation else { return }
-        lock.lock()
-        let disconnected = socket == nil
-        lock.unlock()
-        guard disconnected, executablePath(of: getpid()) != installedPath else { return }
-        installedPath.withCString { path in
-            var arguments: [UnsafeMutablePointer<CChar>?] = [UnsafeMutablePointer(mutating: path), nil]
-            _ = execv(path, &arguments)
-        }
+        guard input.revents & Int16(POLLIN) != 0, startedFromInstallation, lock.withLock({ sock == nil }), executablePath(of: getpid()) != installedPath else { return }
+        installedPath.withCString { var args: [UnsafeMutablePointer<CChar>?] = [UnsafeMutablePointer(mutating: $0), nil]; _ = execv($0, &args) }
         perror("mac-cu could not reload its installed MCP client")
     }
     readLines(STDIN_FILENO, beforeReadAtBoundary: checkInstallationBeforeRead) { line in
@@ -722,22 +443,13 @@ func runClient() -> Never {
         for _ in 0..<2 where !sent {
             guard let fd = connection() else { break }
             sent = writeAll(fd, line + Data([0x0a]))
-            if !sent {
-                lock.lock()
-                if socket == fd { socket = nil }
-                lock.unlock()
-            }
+            if !sent { lock.withLock { if sock == fd { sock = nil } } }
         }
-        if !sent, let id = (try? JSONSerialization.jsonObject(with: line) as? [String: Any])?["id"] {
+        if !sent, let id = parseJSONDict(line)?["id"] {
             _ = writeLine(1, ["jsonrpc": "2.0", "id": id, "error": ["code": -32000, "message": "mac-cu could not reach its daemon (see stderr). Run setup.py."]])
         }
         return true
     }
     exit(0)
 }
-
-/// `mac-cu --quit-daemon` (setup.py, before it starts the new build): quit the daemon when it runs.
-func runQuitDaemonCommand() -> Never {
-    if let fd = connectSocket(daemonSocket) { stopDaemon(fd) }
-    exit(0)
-}
+func runQuitDaemonCommand() -> Never { if let fd = connectSocket(daemonSocket) { stopDaemon(fd) }; exit(0) }
