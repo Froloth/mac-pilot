@@ -58,4 +58,8 @@ python3 scripts/package_release.py --output dist
 
 Native checks require a Mac with Xcode. Foreground UI checks run serially on an unlocked desktop. Repository checks, a published catalog, installed/enabled Plugins, fresh-session tool descriptions and verified runtime behavior are separate evidence. See [release procedure](docs/releasing.md) and [native validation evidence](docs/mac-cu-device-window-validation.md).
 
-Project-specific app schemes in Simulator Pilot must be adapted to the target project. Original attribution and the [upstream MIT license](mac-computer-use/skills/mac-computer-use/LICENSE) are retained; see [notices](NOTICE.md).
+Project-specific app schemes in Simulator Pilot must be adapted to the target project.
+
+## License
+
+MIT License — see [LICENSE](LICENSE). Original attribution and the [upstream MIT license](mac-computer-use/skills/mac-computer-use/LICENSE) are retained; see [notices](NOTICE.md).
