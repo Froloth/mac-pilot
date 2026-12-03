@@ -6,6 +6,9 @@ import System
 @_weakLinked import CoreDeviceUtilities
 
 private var activePhysicalTest: PhysicalXCTestSession?
+private let protectedApprovalAppIDs: Set<String> = [
+    "dev.oozoofrog.kcsecretios", "dev.oozoofrog.kcsecretwatch", "com.oozoofrog.ios",
+]
 private func ensure(_ ok: Bool, _ msg: String) throws { if !ok { throw ToolError(msg) } }
 
 private func xctestSummary(_ payload: [String: Any], action: String) -> String? {
@@ -56,10 +59,14 @@ func physicalAgentDeviceTool(_ args: [String: Any]) throws -> [String: Any] {
     }
     if action == "xctestStart" {
         try ensure(activePhysicalTest == nil, "A MacPilot XCTest session already exists. Its owner must stop it first.")
-        let selected = try physicalDeviceTool.checkXCTestAccess(id), target = args.str("app")
+        let target = args.str("app")
         if args["app"] != nil {
             try ensure(target.map { $0.utf8.count <= 255 && $0.range(of: #"^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$"#, options: .regularExpression) != nil } ?? false, "app must be a bundle identifier.")
         }
+        if let target, protectedApprovalAppIDs.contains(target.lowercased()) {
+            throw ToolError("Approval app “\(target)” is strictly local-only and cannot be automated by device XCTest.")
+        }
+        let selected = try physicalDeviceTool.checkXCTestAccess(id)
         let runner = try PhysicalXCTestSession(owner: client.activityID, selection: selected, target: target)
         (activePhysicalTest, client.physicalTestEnd) = (runner, nil)
         runner.scheduleReaping { [weak client] reason in

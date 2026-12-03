@@ -10,16 +10,24 @@ let savedAllowList = FileManager.default.homeDirectoryForCurrentUser
 
 // MARK: - App approval
 
-func askUser(app name: String, bundleID: String?) -> String {
+func askUser(app name: String, bundleID: String?, cancellation: ApprovalCancellation) -> AppApprovalDecision? {
+    guard !cancellation.isCancelled else { return nil }
     let dialog = selfProcess(["--approve", name] + (bundleID.map { [$0] } ?? []))
     let done = DispatchSemaphore(value: 0)
     dialog.terminationHandler = { _ in done.signal() }
-    guard (try? dialog.run()) != nil else { return "cancel" }
-    if done.wait(timeout: .now() + 180) == .timedOut { dialog.terminate(); return "cancel" }
-    return dialog.terminationReason == .exit ? ([0: "accept", 1: "decline", 2: "always"][dialog.terminationStatus] ?? "cancel") : "cancel"
+    guard (try? dialog.run()) != nil else { return nil }
+    cancellation.setHandler {
+        if dialog.isRunning { dialog.terminate() }
+    }
+    if done.wait(timeout: .now() + 180) == .timedOut { cancellation.cancel(); return nil }
+    guard !cancellation.isCancelled, dialog.terminationReason == .exit else { return nil }
+    return [0: .accept, 1: .decline, 2: .always][dialog.terminationStatus]
 }
 
 func runApprovalDialog(name: String, bundleID: String?) -> Never {
+    do { try checkProtectedTarget(name: name, bundleID: bundleID) }
+    catch let error as ToolError { fputs(error.message + "\n", stderr); exit(1) }
+    catch { exit(1) }
     NSApplication.shared.setActivationPolicy(.accessory)
     let alert = NSAlert()
     alert.messageText = "Allow mac-cu to use “\(name)”?"
@@ -46,19 +54,20 @@ func saveAlwaysAllowed(_ name: String, bundleID: String?) {
     else { try? line.write(to: savedAllowList, atomically: true, encoding: .utf8) }
 }
 
+private let brokerSigningAvailable = KCSecretBrokerClient.isSelfAppleSigned()
+
 func approve(_ name: String, bundleID: String?) throws {
-    let keys = [name.lowercased()] + (bundleID.map { [$0.lowercased()] } ?? [])
-    let approved = currentSession?.approvedApps ?? []
-    if keys.contains(where: approved.contains) || !alwaysAllowed().isDisjoint(with: keys) { return }
-    if let client = currentSession, desktopFocusBusy(owner: client) {
-        throw ToolError("Desktop focus is held. End the foreground interaction before opening another app approval.")
-    }
-    switch askUser(app: name, bundleID: bundleID) {
-    case "accept": currentSession?.approvedApps.formUnion(keys)
-    case "always": currentSession?.approvedApps.formUnion(keys); saveAlwaysAllowed(name, bundleID: bundleID)
-    case "decline": throw ToolError("The user did not allow mac-cu to use \"\(name)\". Do not try another way to use it.")
-    default: throw ToolError("The user did not answer the approval request to use \"\(name)\" in 3 minutes. Do not try another way to use it. Tell the user. To allow the app without a request, the user can choose Always Allow in the dialog, or add \"\(name)\" to \(savedAllowList.path) (one app name or bundle ID per line).")
-    }
+    try checkProtectedTarget(name: name, bundleID: bundleID)
+    let client = currentSession
+    try approveApp(name, bundleID: bundleID, session: client, sessionLabel: client?.approvalLabel ?? "mac-cu", broker: {
+        guard client != nil else { return (nil, nil) }
+        guard brokerSigningAvailable else {
+            return (nil, "Remote approval is disabled because this mac-cu build is ad-hoc signed or lacks a valid Apple signature.")
+        }
+        return (KCSecretBrokerClient(), nil)
+    }, allowed: alwaysAllowed, save: { saveAlwaysAllowed(name, bundleID: bundleID) },
+       focusBusy: { client.map { desktopFocusBusy(owner: $0) } ?? false },
+       askLocal: { askUser(app: name, bundleID: bundleID, cancellation: $0) })
 }
 
 // MARK: - Tool schemas
@@ -188,6 +197,9 @@ func callTool(_ name: String, _ args: [String: Any]) -> [String: Any] {
         case "simulator": return try simulatorTool(args)
         case "webinspector": return try webInspectorTool(args)
         default: break
+        }
+        if ["get_app_state", "act", "decide"].contains(name), let target = args.str("app") {
+            try checkProtectedTarget(name: target, bundleID: nil)
         }
         guard requestAccessibility() else { return textResult(accessibilityHelp, isError: true) }
         switch name {

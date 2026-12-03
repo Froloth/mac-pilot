@@ -6,16 +6,37 @@ let maxElements = 1500, maxDepth = 60
 let containerRoles: Set<String> = ["AXGroup", "AXUnknown", "AXSplitGroup", "AXLayoutArea", "AXLayoutItem"]
 let quietActions: Set<String> = ["AXShowMenu", "AXScrollToVisible"]
 
-func attribute(_ el: AXUIElement, _ name: String) -> CFTypeRef? {
+private func rawAXAttribute(_ el: AXUIElement, _ name: String) -> CFTypeRef? {
     var r: CFTypeRef?; return AXUIElementCopyAttributeValue(el, name as CFString, &r) == .success ? r : nil
 }
-func string(_ el: AXUIElement, _ name: String) -> String? {
-    guard let raw = attribute(el, name) else { return nil }
+private func secureField(role: String?, subrole: String?) -> Bool {
+    role?.caseInsensitiveCompare("AXSecureTextField") == .orderedSame
+        || subrole?.range(of: "Secure", options: .caseInsensitive) != nil
+}
+private func secureField(_ element: AXUIElement, readAX: (AXUIElement, String) -> CFTypeRef? = rawAXAttribute) -> Bool {
+    secureField(role: readAX(element, kAXRoleAttribute) as? String,
+                subrole: readAX(element, kAXSubroleAttribute) as? String)
+}
+private func checkFocusedTextInput(_ session: Session, readAX: (AXUIElement, String) -> CFTypeRef?) throws {
+    let appElement = AXUIElementCreateApplication(session.app.processIdentifier)
+    for root in [session.root, appElement] {
+        if let focused = element(readAX(root, kAXFocusedUIElementAttribute)), secureField(focused, readAX: readAX) {
+            throw ToolError("mac-cu cannot send keyboard input to a focused secure text field.")
+        }
+    }
+}
+func attribute(_ el: AXUIElement, _ name: String) -> CFTypeRef? {
+    if name == kAXValueAttribute, secureField(el) { return nil }
+    return rawAXAttribute(el, name)
+}
+private func axText(_ value: CFTypeRef?) -> String? {
+    guard let raw = value else { return nil }
     let scalar = CFGetTypeID(raw) == CFNumberGetTypeID() || CFGetTypeID(raw) == CFBooleanGetTypeID()
     guard let text = raw as? String ?? (scalar ? "\(raw)" : nil) else { return nil }
     let clean = text.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces)
     return clean.isEmpty ? nil : (clean.count > 160 ? String(clean.prefix(160)) + "…" : clean)
 }
+func string(_ el: AXUIElement, _ name: String) -> String? { axText(attribute(el, name)) }
 func flag(_ el: AXUIElement, _ name: String) -> Bool? { (attribute(el, name) as? NSNumber)?.boolValue }
 func children(_ el: AXUIElement) -> [AXUIElement] { attribute(el, kAXChildrenAttribute) as? [AXUIElement] ?? [] }
 func axRole(_ n: AXUIElement) -> String? { string(n, kAXRoleAttribute) }
@@ -117,8 +138,15 @@ func applicationURL(_ wanted: String) -> URL? {
     }
     return nil
 }
+private func checkProtectedApp(_ app: NSRunningApplication) throws {
+    try checkProtectedTarget(name: app.localizedName ?? "", bundleID: app.bundleIdentifier)
+    for alias in [app.bundleURL?.deletingPathExtension().lastPathComponent, app.executableURL?.lastPathComponent].compactMap({ $0 }) {
+        try checkProtectedTarget(name: alias, bundleID: nil)
+    }
+}
 func session(for name: String) throws -> Session {
-    let wanted = name.trimmingCharacters(in: .whitespaces).lowercased()
+    try checkProtectedTarget(name: name, bundleID: nil)
+    let wanted = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     try axCheck(!wanted.isEmpty, "Give the app name, for example \"Calculator\".")
     let apps = DispatchQueue.main.sync { NSWorkspace.shared.runningApplications }
     let cands = apps.filter { [.regular, .accessory].contains($0.activationPolicy) && matches($0, wanted) }
@@ -126,19 +154,32 @@ func session(for name: String) throws -> Session {
     try axCheck(found.count <= 1, "Multiple running apps match \(name). Use the intended bundle ID: " + found.compactMap(\.bundleIdentifier).sorted().joined(separator: ", ") + ".")
     let running = found.first != nil, app: NSRunningApplication
     if let existing = found.first {
+        try checkProtectedApp(existing)
         try approve(existing.localizedName ?? name, bundleID: existing.bundleIdentifier); app = existing
     } else {
         let names = apps.filter { $0.activationPolicy == .regular }.compactMap(\.localizedName).sorted()
         let url = try axNeed(applicationURL(wanted), "No app named \"\(name)\". Running apps: \(names.joined(separator: ", ")).")
-        try approve(stripApp(FileManager.default.displayName(atPath: url.path)), bundleID: Bundle(url: url)?.bundleIdentifier)
+        let bundle = Bundle(url: url)
+        try checkProtectedTarget(name: url.deletingPathExtension().lastPathComponent, bundleID: bundle?.bundleIdentifier)
+        if let executableName = bundle?.executableURL?.lastPathComponent {
+            try checkProtectedTarget(name: executableName, bundleID: nil)
+        }
+        try approve(stripApp(FileManager.default.displayName(atPath: url.path)), bundleID: bundle?.bundleIdentifier)
         let cfg = NSWorkspace.OpenConfiguration(); cfg.activates = false
         var launched: NSRunningApplication?; let done = DispatchSemaphore(value: 0)
         NSWorkspace.shared.openApplication(at: url, configuration: cfg) { launched = $0; _ = $1; done.signal() }
         _ = done.wait(timeout: .now() + 15)
         app = try axNeed(launched, "Could not open \(url.lastPathComponent).")
+        if let expectedID = bundle?.bundleIdentifier {
+            try axCheck(app.bundleIdentifier == expectedID, "The launched app does not match the approved bundle ID.")
+        }
     }
+    try checkProtectedApp(app)
+    try axCheck(!app.isTerminated, "The approved app exited before mac-cu could use it.")
     let pid = resolvedPid(app)
-    if running, let cached = sessions[pid], !cached.app.isTerminated { return cached }
+    try axCheck(pid > 0, "mac-cu could not identify the approved app's process.")
+    if running, let cached = sessions[pid], !cached.app.isTerminated,
+       cached.app.bundleIdentifier == app.bundleIdentifier, cached.app.launchDate == app.launchDate { return cached }
     let created = Session(app: app); if !running { created.opened = Date() }; sessions[pid] = created; return created
 }
 
@@ -174,26 +215,30 @@ struct TreeRow { let node: AXUIElement, indent: Int, parent: Int?, body: String 
 /// `parent` is the index in `rows` of the nearest shown ancestor.
 func render(_ node: AXUIElement, indent: Int = 0, depth: Int = 0, parent: Int? = nil, includeChildren: Bool = true, rows: inout [TreeRow]) {
     guard depth < maxDepth, rows.count < maxElements else { return }
-    let role = axRole(node) ?? "AXUnknown", title = string(node, kAXTitleAttribute)
-    let fields: [(String, String?)] = [("id", string(node, kAXIdentifierAttribute)),
+    let rawRole = rawAXAttribute(node, kAXRoleAttribute), rawSubrole = rawAXAttribute(node, kAXSubroleAttribute)
+    let secure = secureField(role: rawRole as? String, subrole: rawSubrole as? String)
+    let role = axText(rawRole) ?? "AXUnknown", subrole = axText(rawSubrole)
+    let title = secure ? nil : string(node, kAXTitleAttribute)
+    let fields: [(String, String?)] = secure ? [("value", "[REDACTED:secure_field]")] : [
+        ("id", string(node, kAXIdentifierAttribute)),
         ("desc", string(node, kAXDescriptionAttribute).flatMap { $0 == title ? nil : $0 }),
-        ("value", role == "AXScrollBar" ? nil : string(node, kAXValueAttribute).flatMap { $0 == title ? nil : $0 }),
+        ("value", role == "AXScrollBar" ? nil : axText(rawAXAttribute(node, kAXValueAttribute)).flatMap { $0 == title ? nil : $0 }),
         ("placeholder", string(node, kAXPlaceholderValueAttribute))]
     let actions = actionNames(node).filter { !quietActions.contains($0) }
     var childIndent = indent, childParent = parent
     if title != nil || fields.contains(where: { $0.1 != nil }) || !actions.isEmpty || !containerRoles.contains(role) {
-        let sub = string(node, kAXSubroleAttribute).map { "/" + $0.dropFirst(2) } ?? ""
+        let sub = subrole.map { "/" + $0.dropFirst(2) } ?? ""
         var parts = [String(role.dropFirst(2)) + sub] + (title.map { ["\"\($0)\""] } ?? [])
             + fields.compactMap { k, v in v.map { "\(k)=\"\($0)\"" } }
         if !impliedPressRoles.contains(role) { if !actions.isEmpty { parts.append("[" + actions.map(actionLabel).joined(separator: ",") + "]") } }
         else if actions != ["AXPress"] { parts.append("[" + actions.map(actionLabel).joined(separator: ",") + "]") }
         parts += [(kAXEnabledAttribute, false, "disabled"), (kAXFocusedAttribute, true, "focused"), (kAXSelectedAttribute, true, "selected")]
             .compactMap { flag(node, $0.0) == $0.1 ? $0.2 : nil }
-        if isSettable(node, kAXValueAttribute) { parts.append("editable") }
+        if !secure, isSettable(node, kAXValueAttribute) { parts.append("editable") }
         rows.append(TreeRow(node: node, indent: indent, parent: parent, body: parts.joined(separator: " ")))
         childIndent += 1; childParent = rows.count - 1
     }
-    if includeChildren { children(node).forEach { render($0, indent: childIndent, depth: depth + 1, parent: childParent, rows: &rows) } }
+    if includeChildren, !secure { children(node).forEach { render($0, indent: childIndent, depth: depth + 1, parent: childParent, rows: &rows) } }
 }
 
 /// Keeps the number of each element already numbered in the same window; new elements get new numbers.
@@ -289,7 +334,7 @@ private func windowList(_ option: CGWindowListOption, pid: pid_t) -> [[String: A
 private func windowBounds(_ info: [String: Any]) -> CGRect? { (info[kCGWindowBounds as String] as? NSDictionary).flatMap { CGRect(dictionaryRepresentation: $0) } }
 
 func capture(session: Session, window: AXUIElement, guides: [GuideBox]? = nil) -> String? {
-    guard let bounds = frame(window) else { return nil }
+    guard (try? checkProtectedApp(session.app)) != nil, let bounds = frame(window) else { return nil }
     let popover = axRole(window) == kAXPopoverRole
     let windows = windowList(popover ? .optionOnScreenOnly : .optionAll, pid: session.pid).filter { popover || ($0[kCGWindowLayer as String] as? Int) == 0 }
     var popoverID: CGWindowID?
@@ -351,8 +396,9 @@ func pressKey(_ combo: String, pid: pid_t) throws {
     else if key.count == 1, let ch = key.lowercased().first { try postKey(characterKeys[ch] ?? 0, character: key, flags: flags, pid: pid) }
     else { throw ToolError("Unknown key \"\(key)\". Use a character or one of: \(namedKeys.keys.sorted().joined(separator: ", ")).") }
 }
-func typeText(_ text: String, pid: pid_t) throws {
+private func typeText(_ text: String, pid: pid_t, checkFocus: () throws -> Void) throws {
     for ch in text {
+        try checkFocus()
         let nl = ch == "\n"
         try postKey(nl ? 36 : (characterKeys[Character(ch.lowercased())] ?? 0), character: nl ? nil : String(ch), flags: ch.isUppercase ? .maskShift : [], pid: pid)
     }
@@ -384,7 +430,7 @@ func postClick(at pt: CGPoint, count: Int, right: Bool, pid: pid_t) throws {
 
 // MARK: - Actions & act
 
-func run(_ action: [String: Any], session: Session) throws -> String {
+func run(_ action: [String: Any], session: Session, readAX: (AXUIElement, String) -> CFTypeRef? = rawAXAttribute) throws -> String {
     let type = try axNeed(action.str("type"), "Each action needs a \"type\".")
     let pid = session.pid, count = action["count"] as? Int ?? 1, right = action.str("button") == "right"
     func req(_ k: String) throws -> String { try axNeed(action.str(k), "\(type) needs \"\(k)\".") }
@@ -409,12 +455,21 @@ func run(_ action: [String: Any], session: Session) throws -> String {
         let b = try axNeed(frame(node), "Element \(i) has no position to click."), pt = CGPoint(x: b.midX, y: b.midY)
         try postClick(at: pt, count: count, right: right, pid: pid); return "click \(i): mouse events at \(ptStr(pt))"
     case "set_value":
-        let (i, node) = try target(); focus(node)
+        let (i, node) = try target(cursor: false)
+        try axCheck(!secureField(node), "mac-cu cannot set values in secure text fields.")
+        showCursor(on: node, pid: pid); focus(node)
         try check(axSet(node, kAXValueAttribute, try req("text") as CFString), "set_value \(i)"); return "set_value \(i)"
-    case "type_text": try typeText(try req("text"), pid: pid); return "type_text"
-    case "press_key": let key = try req("key"); try pressKey(key, pid: pid); return "press_key \(key)"
+    case "type_text":
+        try typeText(try req("text"), pid: pid) { try checkFocusedTextInput(session, readAX: readAX) }
+        return "type_text"
+    case "press_key":
+        let key = try req("key")
+        try checkFocusedTextInput(session, readAX: readAX)
+        try pressKey(key, pid: pid)
+        return "press_key \(key)"
     case "select_text":
         let (i, node) = try target(cursor: false), wanted = try req("text")
+        try axCheck(!secureField(node), "mac-cu cannot read or select text in secure text fields.")
         guard let whole = attribute(node, kAXValueAttribute) as? String, let found = whole.range(of: wanted) else {
             throw ToolError("Element \(i) does not contain \"\(wanted)\".")
         }

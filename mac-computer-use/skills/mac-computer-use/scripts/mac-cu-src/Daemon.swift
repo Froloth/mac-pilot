@@ -25,11 +25,13 @@ func exchange(_ fd: Int32, _ message: [String: Any]) -> [String: Any]? {
 
 // MARK: - Daemon
 
-final class AgentSession {
+final class AgentSession: AppApprovalSession {
     let activityID = UUID(), fd: Int32
     var physicalTestEnd: (device: UUID, reason: String)?, physicalTestAllowed: UUID?
     var lastEndedDesktopChain: (id: String, app: NSRunningApplication)?
     var agent = "?", version = "", identity: AgentIdentity?, env: [String: String] = [:], approvedApps: Set<String> = []
+    var remoteLeases: [String: RemoteAppLease] = [:] // Owned by handleQueue, like approvedApps.
+    var approvalLabel: String { identity?.label ?? "mac-cu · \(activityID.uuidString)" }
     var current: (tool: String, target: String, started: Date)?
     private let lock = NSLock()
     private var disconnected = false, requestID = "", cancelledIDs: Set<String> = []
@@ -121,6 +123,7 @@ func serve(_ fd: Int32, host: String?) {
     }
     conn.disconnect()
     handleQueue.async {
+        conn.remoteLeases.removeAll()
         endPhysicalXCTest(owner: conn.activityID); releaseDesktopFocus(owner: conn); desktopForgetAttempts(conn)
         sessions.values.forEach { $0.lastRenderedByClient.removeValue(forKey: conn.activityID) }
     }
