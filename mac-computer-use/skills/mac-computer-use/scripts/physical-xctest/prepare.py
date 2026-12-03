@@ -56,7 +56,7 @@ def main():
         raise RuntimeError("Physical runner has no embedded provisioning profile")
     pointer.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(mode="w", dir=pointer.parent, delete=False) as tmp:
-        json.dump({"configuration": str(config), "transport": "watch-files-v1" if watch else "usb-socket-v1"}, tmp)
+        json.dump({"configuration": str(config), "transport": "watch-files-v1" if watch else "usb-socket-v1"} | ({} if watch else {"network": "files-v1"}), tmp)
     os.replace(tmp.name, pointer)
     print(json.dumps({"configuration": str(config), "runner": str(host)}))
 

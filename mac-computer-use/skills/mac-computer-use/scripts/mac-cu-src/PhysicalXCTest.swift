@@ -102,24 +102,28 @@ final class PhysicalXCTestSession {
 
     init(owner: UUID, selection: PhysicalDeviceInfo, target: String?) throws {
         guard let hardwareUDID = selection.hardwareUDID, !hardwareUDID.isEmpty else { throw ToolError("Missing hardware UDID for the selected XCTest destination.") }
-        let watch = selection.isAppleWatch, fm = FileManager.default
+        // Without a USB loopback (watch, or iPhone/iPad over the network) commands travel as files in the runner's container.
+        let watch = selection.isAppleWatch, files = watch || selection.transport != "wired", fm = FileManager.default
         let ptr = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/mac-cu/\(watch ? "watch-xctest.json" : "physical-xctest.json")")
         guard let data = try? Data(contentsOf: ptr), let prep = try? JSONDecoder().decode([String: String].self, from: data),
-              prep["transport"] == (watch ? "watch-files-v1" : "usb-socket-v1"), let configPath = prep["configuration"],
+              prep["transport"] == (watch ? "watch-files-v1" : "usb-socket-v1"), watch || !files || prep["network"] == "files-v1",
+              let configPath = prep["configuration"],
               var config = NSDictionary(contentsOfFile: configPath) as? [String: Any],
               var test = config.dict("MacPilotRunner"), let bundle = test.str("TestHostBundleIdentifier") else {
             throw ToolError("Prepare the selected platform with physical-xctest/prepare.py --platform \(watch ? "watchOS" : "iOS") first.")
         }
-        (self.owner, self.device, self.hardwareUDID, startupLimit) = (owner, selection.identifier, hardwareUDID, watch ? 240 : 90)
+        (self.owner, self.device, self.hardwareUDID, startupLimit) = (owner, selection.identifier, hardwareUDID, files ? 240 : 90)
         let base = URL(fileURLWithPath: configPath).deletingLastPathComponent().appendingPathComponent("MacPilot-\(session.uuidString)")
         (configuration, work) = (base.appendingPathExtension("xctestrun"), base)
         try fm.createDirectory(at: work, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         do {
-            if watch { watchBundle = bundle; watchTransfer = try openWatchTransfer(device: device) }
+            if files { watchBundle = bundle; watchTransfer = try openWatchTransfer(device: device) }
             var env = test["EnvironmentVariables"] as? [String: String] ?? [:]
             env.merge(["MACPILOT_SESSION": session.uuidString, "MACPILOT_PORT": "\(port)", "MACPILOT_KEY": key.withUnsafeBytes { Data($0).base64EncodedString() }]) { $1 }
             env["MACPILOT_TARGET"] = target
-            (test["EnvironmentVariables"], test["SystemAttachmentLifetime"], config["MacPilotRunner"]) = (env, "keepNever", test)
+            if files && !watch { env["MACPILOT_TRANSPORT"] = "files" }
+            (test["EnvironmentVariables"], test["SystemAttachmentLifetime"]) = (env, "keepNever")
+            config["MacPilotRunner"] = test  // separately: a tuple assignment would store test before these edits
             let bytes = try PropertyListSerialization.data(fromPropertyList: config, format: .xml, options: 0)
             try ensure(fm.createFile(atPath: configuration.path, contents: bytes, attributes: [.posixPermissions: 0o600]), "Cannot write the private XCTest configuration.")
             let logURL = work.appendingPathComponent("xcodebuild.log")
@@ -128,7 +132,7 @@ final class PhysicalXCTestSession {
             process.executableURL = URL(fileURLWithPath: "/usr/bin/xcodebuild")
             process.arguments = [
                 "test-without-building", "-xctestrun", configuration.path, "-destination", "id=\(hardwareUDID)",
-                "-parallel-testing-enabled", "NO", "-destination-timeout", watch ? "120" : "30",
+                "-parallel-testing-enabled", "NO", "-destination-timeout", files ? "120" : "30",
                 "-test-timeouts-enabled", "YES", "-maximum-test-execution-time-allowance", "960",
                 "-resultBundlePath", work.appendingPathComponent("test.xcresult").path
             ]
@@ -153,14 +157,16 @@ final class PhysicalXCTestSession {
         defer { try? log.close() }
         guard let len = try? log.seekToEnd(), (try? log.seek(toOffset: len - min(len, 8192))) != nil, let bytes = try? log.readToEnd() else { return exit }
         let tail = String(decoding: bytes, as: UTF8.self), lines = tail.split(separator: "\n").filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
-        let detail = (lines.last { $0.localizedCaseInsensitiveContains("error:") } ?? lines.last).map { exit + " " + $0.suffix(400) } ?? exit
+        // Prefer the runner's own test failure over later Xcode diagnostics-collection noise.
+        let detail = (lines.last { $0.contains(": error: -[") } ?? lines.last { $0.localizedCaseInsensitiveContains("error:") } ?? lines.last).map { exit + " " + $0.suffix(400) } ?? exit
         guard tail.localizedCaseInsensitiveContains("enabling automation mode") else { return detail }
         return detail + " Approve the 'Enable UI Automation' Touch ID, Face ID or passcode prompt on the device (or enable Settings > Developer > Enable UI Automation), then retry xctestStart."
     }
     private func abort(_ msg: String) -> ToolError { interrupt(); return ToolError(msg) }
     private func checkProcess() throws {
         try ensure(!finished, "The XCTest session is ending. Stop it before sending commands.")
-        try ensure(process.isRunning, exitDescription)
+        // exitDescription reads terminationStatus, which raises while xcodebuild still runs; build it only after exit.
+        guard process.isRunning else { throw ToolError(exitDescription) }
     }
 
     func status() throws -> [String: Any] {
@@ -173,7 +179,7 @@ final class PhysicalXCTestSession {
             do {
                 guard let rec = try watchRead(until: XCTestSocket.now + 5) else { return }
                 guard try validate(rec).str("state") == "ready" else { throw XCTestSocketError.frame }; ready = true
-            } catch { throw abort("Invalid watch runner handshake. Stop the session and rebuild the watchOS runner.") }
+            } catch { throw abort("Invalid runner handshake over the file service. Stop the session and rebuild the runner with prepare.py.") }
             return
         }
         guard let wired = try Usbmux.devices().first(where: { $0.isUSB && $0.serial.caseInsensitiveCompare(hardwareUDID) == .orderedSame }) else {
@@ -269,9 +275,9 @@ private func openWatchTransfer(device: UUID) throws -> any TransferFilesProtocol
           #_hasSymbol(FileServicePath.init(domain:relativePath:directoryTransferOptions:)),
           #_hasSymbol(CapabilityStaticMember<TransferFilesCapability>.remoteFileTransfer),
           watchTransferProtocol(TransferFilesCapability.self) == (any TransferFilesProtocol).self else {
-        throw ToolError("The selected Xcode does not provide the watch runner file service.")
+        throw ToolError("The selected Xcode does not provide the runner file service.")
     }
-    return try physicalBlocking(20, "the watch runner file service") {
+    return try physicalBlocking(20, "the runner file service") {
         guard let remote = DeviceManager.shared.devices[device] else { throw PhysicalSessionError.notFound }
         return try await remote.getImplementation(for: CapabilityStaticMember<TransferFilesCapability>.remoteFileTransfer)
     }
