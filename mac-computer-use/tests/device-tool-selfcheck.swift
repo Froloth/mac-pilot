@@ -51,8 +51,12 @@ let currentSession: SessionStub? = nil
         locked = false
         refuses { try xctest.checkXCTestAccess(b) }
         _ = try xctest.call(["action": "allow", "device": b.uuidString])
-        refuses { try xctest.checkXCTestAccess(b) }
-        // Physical iPad: supports USB XCTest, landscape/portrait screenshots and sensor_replay; refuses Device Hub view and raw HID.
+        let wireless = try xctest.checkXCTestAccess(b)  // paired on the network: file transport
+        precondition(wireless.hardwareUDID == "wireless-B")
+        // Physical iPad: supports USB or network XCTest, landscape/portrait screenshots and sensor_replay; refuses Device Hub view and raw HID.
+        // Lying flat keeps the last upright UI orientation; an upright landscape phone stays refused.
+        precondition(physicalUIOrientation("faceUp", nonFlat: "portrait") == "portrait" && physicalUIOrientation("faceDown", nonFlat: "landscapeLeft") == "landscapeLeft")
+        precondition(physicalUIOrientation("landscapeRight", nonFlat: "portrait") == "landscapeRight" && physicalUIOrientation("faceUp", nonFlat: nil) == "faceUp")
         let tabletDisplay = PhysicalDisplayState.primary(pixels: CGSize(width: 1640, height: 2360), scale: 2, rotation: "rot270", orientation: "landscapeLeft")
         let tabletInfo = PhysicalDeviceInfo(identifier: a, name: "tablet", model: nil, osVersion: "iPadOS 27",
                                             transport: "wired", connectionState: "Connected", pairingState: "paired", hardwareUDID: "wired-pad", isIPad: true)
@@ -83,7 +87,8 @@ let currentSession: SessionStub? = nil
         refuses { try tablet.checkXCTestAccess(a) }
         locked = false
         _ = try tablet.call(["action": "allow", "device": b.uuidString])
-        refuses { try tablet.checkXCTestAccess(b) }
+        let wifiPad = try tablet.checkXCTestAccess(b)
+        precondition(wifiPad.hardwareUDID == "wifi-pad")
         // Watch fixture access falls back to devicectl lock state when in-process CoreDevice is off.
         var watchFallbackBackend = backend
         watchFallbackBackend.list = { [PhysicalDeviceInfo(identifier: a, name: "watch", model: nil, osVersion: "watchOS 27",

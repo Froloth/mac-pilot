@@ -22,30 +22,38 @@ final class MacPilotTests: XCTestCase {
         }
         let key = SymmetricKey(data: secret), target = env["MACPILOT_TARGET"]
         #if os(watchOS)
-        let fm = FileManager.default
-        let dir = fm.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("macpilot-\(session.uuidString)", isDirectory: true)
-        try fm.createDirectory(at: dir, withIntermediateDirectories: false)
-        defer { try? fm.removeItem(at: dir) }
-        func path(_ n: String) -> URL { dir.appendingPathComponent(n) }
-        try await serve(session: session, target: target, receive: { seq, deadline in
-            let req = path("request-\(seq)")
-            while XCTestSocket.now < deadline {
-                if fm.fileExists(atPath: req.path) {
-                    let h = try FileHandle(forReadingFrom: req)
-                    let bytes: Data = try { defer { try? h.close() }; return try h.read(upToCount: XCTestSocket.Direction.request.limit + 5) ?? Data() }()
-                    if let data = try XCTestSocket.open(bytes, as: .request, key: key) {
-                        if seq > 1 { try fm.removeItem(at: path("request-\(seq - 1)")) }
-                        return data
-                    }
-                }
-                try await Task.sleep(nanoseconds: 150_000_000)
-            }
-            throw XCTestSocketError.timeout
-        }, reply: { seq, data in
-            try XCTestSocket.frame(data, as: .reply, key: key).write(to: path("reply-\(seq)"), options: .atomic)
-            if seq > 0 { try fm.removeItem(at: path("reply-\(seq - 1)")) }
-        })
+        let files = true
         #else
+        // A network-connected iPhone or iPad has no USB loopback; it uses the same file exchange as the watch.
+        let files = env["MACPILOT_TRANSPORT"] == "files"
+        #endif
+        if files {
+            let fm = FileManager.default
+            let dir = fm.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("macpilot-\(session.uuidString)", isDirectory: true)
+            try fm.createDirectory(at: dir, withIntermediateDirectories: false)
+            defer { try? fm.removeItem(at: dir) }
+            func path(_ n: String) -> URL { dir.appendingPathComponent(n) }
+            try await serve(session: session, target: target, receive: { seq, deadline in
+                let req = path("request-\(seq)")
+                while XCTestSocket.now < deadline {
+                    if fm.fileExists(atPath: req.path) {
+                        let h = try FileHandle(forReadingFrom: req)
+                        let bytes: Data = try { defer { try? h.close() }; return try h.read(upToCount: XCTestSocket.Direction.request.limit + 5) ?? Data() }()
+                        if let data = try XCTestSocket.open(bytes, as: .request, key: key) {
+                            if seq > 1 { try fm.removeItem(at: path("request-\(seq - 1)")) }
+                            return data
+                        }
+                    }
+                    try await Task.sleep(nanoseconds: 150_000_000)
+                }
+                throw XCTestSocketError.timeout
+            }, reply: { seq, data in
+                try XCTestSocket.frame(data, as: .reply, key: key).write(to: path("reply-\(seq)"), options: .atomic)
+                if seq > 0 { try fm.removeItem(at: path("reply-\(seq - 1)")) }
+            })
+            return
+        }
+        #if !os(watchOS)
         guard let port = UInt16(env["MACPILOT_PORT"] ?? ""), port >= 49152 else { throw RunnerError("Invalid USB port.") }
         let listener = socket(AF_INET, SOCK_STREAM, 0)
         try check(listener >= 0, "Cannot create the runner socket."); defer { close(listener) }
@@ -89,8 +97,9 @@ final class MacPilotTests: XCTestCase {
             let result: [String: Any]
             do {
                 let count = issueLock.withLock { issueCount }
-                result = try await execute(req, bundleID: target)
+                let value = try await execute(req, bundleID: target)
                 try check(issueLock.withLock { issueCount == count }, "XCTest reported an interaction failure. Observe the app before retrying.")
+                result = value
             } catch { result = ["error": error.localizedDescription] }
             try send(seq, result); seq += 1
         }

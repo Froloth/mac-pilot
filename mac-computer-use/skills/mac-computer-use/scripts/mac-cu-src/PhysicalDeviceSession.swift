@@ -37,6 +37,11 @@ enum PhysicalSessionError: Error, CustomStringConvertible, Equatable {
     }
 }
 
+/// A phone lying flat (faceUp/faceDown) keeps the UI in its last upright orientation, which CoreDevice reports separately.
+func physicalUIOrientation(_ current: String, nonFlat: String?) -> String {
+    ["faceUp", "faceDown"].contains(current) ? nonFlat ?? current : current
+}
+
 struct PhysicalDisplayState: Equatable {
     var portraitPoints: CGSize?, portraitPixels: CGSize?, nativePixels: CGSize?
     var watchPointsWithoutOrientation: CGSize?, anyOrientationPoints: CGSize?
@@ -253,7 +258,9 @@ private final class CoreDeviceRemote: PhysicalRemote {
         return {
             let info = try await disp.displayInfo
             guard let d = info.displays.first(where: { $0.primary }) else { return PhysicalDisplayState() }
-            return .primary(pixels: d.nativeSize, scale: CGFloat(d.pointScale), rotation: d.currentOrientation, orientation: info.orientation?.currentDeviceOrientation.rawValue)
+            let o = info.orientation
+            return .primary(pixels: d.nativeSize, scale: CGFloat(d.pointScale), rotation: d.currentOrientation,
+                            orientation: o.map { physicalUIOrientation($0.currentDeviceOrientation.rawValue, nonFlat: $0.currentDeviceNonFlatOrientation.rawValue) })
         }
     }
 }

@@ -44,7 +44,7 @@ final class DeviceTool {
     @discardableResult
     func checkXCTestAccess(_ id: UUID) throws -> PhysicalDeviceInfo {
         guard let selection, selection.identifier == id else { throw ToolError("Allow this physical device first.") }
-        try checkDevice(selection.isAppleWatch ? selection.pairingState == "paired" : selection.transport == "wired", "Select a paired Apple Watch or a USB iPhone or iPad for XCTest.")
+        try checkDevice(selection.transport == "wired" || selection.pairingState == "paired", "Select a paired Apple Watch, or an iPhone or iPad over USB or paired on the network, for XCTest.")
         guard let readLock = backend.xctestLocked else { throw ToolError("The in-process XCTest lock check is unavailable.") }
         try checkDevice(try !readLock(selection), "Unlock the selected device before using XCTest.")
         return selection
@@ -223,7 +223,7 @@ private func physicalBackend() -> DeviceBackend {
             let dInfo = try info("displays", dev.identifier)
             guard let d = (dInfo["displays"] as? [[String: Any]])?.first(where: { ($0["primary"] as? Bool) == true }),
                   let px = d["nativeSize"] as? [Double], px.count == 2, let sc = d["pointScale"] as? NSNumber else { return PhysicalDisplayState() }
-            let ori = (dInfo["orientation"] as? [String: Any]).map { $0["currentDeviceOrientation"] as? String ?? "unknown" }
+            let ori = (dInfo["orientation"] as? [String: Any]).map { physicalUIOrientation($0["currentDeviceOrientation"] as? String ?? "unknown", nonFlat: $0["currentDeviceNonFlatOrientation"] as? String) }
             return .primary(pixels: CGSize(width: px[0], height: px[1]), scale: CGFloat(sc.doubleValue), rotation: d["currentOrientation"] as? String, orientation: ori)
         })
         guard let pts = disp.points(for: dev) else { throw ToolError("Cannot determine a primary portrait display; landscape and unknown orientation are refused.") }

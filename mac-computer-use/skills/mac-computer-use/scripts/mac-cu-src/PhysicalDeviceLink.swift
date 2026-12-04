@@ -50,7 +50,7 @@ final class PhysicalHIDLink {
     func barrier(timeout: Double) -> Barrier {
         typealias Handler = @convention(block) (xpc_object_t) -> Void
         guard let fn = Self.sym("xpc_remote_connection_send_message_with_reply") else { return .unsupported }
-        let sendWithReply = unsafeBitCast(fn, to: (@convention(c) (xpc_object_t, xpc_object_t, DispatchQueue, Handler) -> Void).self)
+        let sendWithReply = unsafeBitCast(fn, to: (@convention(c) (xpc_object_t, xpc_object_t, DispatchQueue, @escaping Handler) -> Void).self)
         let done = DispatchSemaphore(value: 0), reply = PhysicalBox<xpc_object_t>()
         sendWithReply(connection, Self.barrierMessage(), Self.replyQueue) { reply.value = $0; done.signal() }
         guard done.wait(timeout: .now() + timeout) == .success, let ev = reply.value else { return .timedOut }
@@ -176,7 +176,7 @@ let physicalInProcessSymbols: [String] = {
         ("0B7ManagerC", c + ["6sharedACvgZ", "7devicesSDy10Foundation4UUIDVAA06RemoteB0CGvgTj"]),
         ("0B10Capability", ["TL"]), ("0B11OrientationO", ["8rawValueSSvg", "Ma"]), ("0aB5ErrorV", ["Ma", "s0C0AAMc"]),
         ("10CapabilityV", h), ("11DisplayInfoV", m + ["11orientationAA011OrientationD0VSgvg", "8displaysSayAA0C0VGvg"]),
-        ("15OrientationInfoV", ["07currentbC0AA0bC0Ovg", "Ma", "Mn"]),
+        ("15OrientationInfoV", ["07currentbC0AA0bC0Ovg", "07currentb7NonFlatC0AA0bC0Ovg", "Ma", "Mn"]),
         ("17LockStateProtocol", ["Mp", "P07currentcD0AA0cD0VvgTj", "P07currentcD0AA0cD0VvgTjTu"]),
         ("19DisplayInfoProtocol", ["Mp", "P07displayD0AA0cD0VvgTj", "P07displayD0AA0cD0VvgTjTu"]),
         ("19LockStateCapabilityV", cap), ("21DisplayInfoCapabilityV", cap), ("27CaptureScreenshotCapabilityV", cap),
