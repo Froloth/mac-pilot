@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- 실물 iPhone `device tap`·`swipe`가 입력을 보낸 뒤 응답하지 않던 문제를 고쳤다. 1.8.0부터 CoreDevice 완료 확인 블록을 non-escaping으로 넘겨 mac-cu 데몬이 `SIGTRAP`으로 종료됐다. 이제 탭이 1초 안에 반환된다.
+- mac-cu MCP 클라이언트는 데몬이 호출 도중 종료되면 대기 중인 요청마다 오류를 반환한다. 이전에는 호출이 끝나지 않았다.
+- 실물 기기 XCTest의 1.8.0 회귀 두 가지를 고쳤다. `xctestStatus`가 `xcodebuild` 실행 중에 데몬을 종료시켰고, 러너가 세션 환경 변수를 받지 못해 ready에 도달하지 못했다.
+- 같은 네트워크에 페어링된 iPhone·iPad에서도 XCTest를 쓸 수 있다. 워치와 같은 CoreDevice 파일 교환을 사용한다. 기존 등록을 쓰려면 `prepare.py --platform iOS`를 다시 실행해야 한다.
+- 책상에 눕힌 iPhone(`faceUp`/`faceDown`)은 마지막으로 세운 방향 기준으로 스크린샷과 입력을 허용한다.
+- MacPilot Runner가 Xcode 27.2에서 컴파일되도록 고쳤다.
+
 ## 1.9.0 — 2026-12-03
 
 mac-computer-use 1.40.0, simulator-pilot 1.11.0.

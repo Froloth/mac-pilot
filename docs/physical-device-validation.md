@@ -101,7 +101,7 @@ eyebuild dir device-live-check
 D=/Volumes/eyedisk/build/mac-pilot/device-live-check
 S=mac-computer-use/skills/mac-computer-use/scripts/mac-cu-src
 export TMPDIR="$D" CLANG_MODULE_CACHE_PATH="$D/cache" PYTHONDONTWRITEBYTECODE=1
-{ sed -n '1,/^@main struct HIDTransportSelfcheck/ p' mac-computer-use/tests/hid-transport-selfcheck.swift | sed '$d'; sed -n '/^final class HIDLink {/,/^var hidLinks:/p' "$S/Simulator.swift" | sed '$d'; sed -n '/^let usKeys:/,/^\/\/ MARK: - Pasteboard/p' "$S/Simulator.swift" | sed '$d'; sed -n '/^struct ShellResult /,/^struct SimulatorScreen /p' "$S/Simulator.swift" | sed '$d'; sed -n '/^func jpegBase64(/,/^func point(/p' "$S/Simulator.swift" | sed '$d' | sed 's/, guides: \[GuideBox\]? = nil//' | sed 's/let picture = guides.map.*$/let picture = scaled/' | sed 's/guides == nil ? 0.7 : 0.8/0.7/'; } > "$D/stubs.swift"
+{ sed -n '1,/^@main struct HIDTransportSelfcheck/ p' mac-computer-use/tests/hid-transport-selfcheck.swift | sed '$d'; sed -n '/^final class HIDLink {/,/^var hidLinks:/p' "$S/Simulator.swift" | sed '$d'; sed -n '/^let usKeys:/,/^\/\/ MARK: - Pasteboard/p' "$S/Simulator.swift" | sed '$d'; sed -n '/^struct ShellResult /,/^struct SimulatorScreen /p' "$S/Simulator.swift" | sed '$d'; sed -n '/^func jpegBase64(/,/^func point(/p' "$S/Simulator.swift" | sed '$d' | sed 's/, guides: \[GuideBox\]? = nil//' | sed 's/guides\.map { drawGuides(on: scaled, boxes: \$0) } ?? scaled/scaled/' | sed 's/guides == nil ? 0.7 : 0.8/0.7/'; sed -n '/^func shell(/,/^private func xcrun(/p' "$S/Simulator.swift" | sed '$d'; } > "$D/stubs.swift"
 sed 's/remote.send(message)/observedSend(remote, message)/' "$S/Device.swift" > "$D/Device.swift"
 FLAGS=$(python3 mac-computer-use/skills/mac-computer-use/scripts/native_build.py --emit-stub-modules "$D/modules")  # bash; zsh: ${=FLAGS}
 swiftc -parse-as-library $FLAGS "$D/stubs.swift" "$S/SimulatorGestureHID.swift" "$S/PhysicalDeviceLink.swift" "$S/PhysicalDeviceSession.swift" "$D/Device.swift" mac-computer-use/tests/device-live-harness.swift -o "$D/device-live-harness"
@@ -113,6 +113,17 @@ eyebuild rm device-live-check
 
 `check-device-live.py` also accepts `list`, `allow`, `release`, `tap`, `swipe`, `button`, `key` and `type`
 with `--args '<JSON>'` (`view` / Device Hub was removed in mac-computer-use 1.38.0 in favor of XCTest UI automation). The offline checks of the same code run in `scripts/check.sh`.
+
+## Xcode 27.2 run, 2026-12-04
+
+Same iPhone 14 Pro on iOS 27.2.1, first over the network (`localNetwork`, tunnel connected) and later over USB.
+
+- **HID input crashed the daemon.** Every `tap` delivered its touch, then the mac-cu daemon stopped with `EXC_BREAKPOINT` in `PhysicalHIDLink.barrier(timeout:)`, and the MCP call never answered. The guarded harness built from the 1.9.0 source printed `closure argument passed as @noescape to Objective-C has escaped` at the `xpc_remote_connection_send_message_with_reply` call. Release 1.8.0 had started passing the reply block inline to a `@convention(c)` type whose block parameter was not `@escaping`; RemoteXPC keeps the block until the reply arrives. With the parameter marked `@escaping`, the harness tap over the network returned in 0.57 s (barrier answered in 19 ms). The installed MCP tap over USB returned in 0.38 s (barrier 141 ms), and the next screenshot showed the Home Screen folder closing.
+- **The MCP client waited forever when the daemon stopped mid-call.** It now answers every request still pending on that daemon connection with a JSON-RPC error.
+- **`xctestStatus` crashed the daemon** while `xcodebuild` ran: the status check built its exit message from `Process.terminationStatus`, which raises before the process exits. **The runner never received its session environment**: a tuple assignment stored the run configuration before adding `MACPILOT_*`, so the runner failed with "Start this runner from MacPilot." Both came from the 1.8.0 consolidation.
+- **XCTest over the network.** The runner uses the watch's file exchange through the CoreDevice file service when the iPhone is not on USB. Over the network, `xctestStart` reached `ready` in 10 s, `xctestPing` took 0.48 s and an `xctestTap` on a SpringBoard status bar label took 1.55 s. Over USB: `ready` in 9 s, `xctestTap` 1.03 s. `xctestStop` confirmed the runner exit both times.
+- **Lying flat.** The phone on a desk reports `faceUp`. Screenshot and HID input now use `currentDeviceNonFlatOrientation` in that case; an upright landscape phone is still refused.
+- The runner source failed to compile on Xcode 27.2 (27B48) with `immutable value 'result' may only be initialized once`; it now assigns `result` after the post-command check.
 
 ## Network run, 2026-11-14
 

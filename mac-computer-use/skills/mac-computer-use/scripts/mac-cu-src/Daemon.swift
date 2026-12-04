@@ -424,15 +424,24 @@ func runClient() -> Never {
     let env = ProcessInfo.processInfo.environment.filter { DecisionSettings.environmentNames.contains($0.key) }
     let identity = AgentIdentity.detect(environment: ProcessInfo.processInfo.environment, directory: FileManager.default.currentDirectoryPath, parent: getppid(), fallbackAgent: agent)
     let hello: [String: Any] = ["mac-cu": "hello", "version": bundleVersion, "agent": agent, "env": env, "identity": identity.json]
-    let lock = NSLock(); var sock: Int32?
+    let lock = NSLock(); var sock: Int32?, pending: [Int32: [String: Any]] = [:]
+    func key(_ id: Any) -> String { (id is String ? "s" : "n") + "\(id)" }
     func connection() -> Int32? {
         lock.withLock {
             if let sock { return sock }
             guard let fd = connectDaemon(hello: hello) else { return nil }
             sock = fd
             Thread.detachNewThread {
-                readLines(fd) { FileHandle.standardOutput.write($0 + Data([0x0a])); return true }
-                lock.withLock { if sock == fd { sock = nil } }; close(fd)
+                readLines(fd) { line in
+                    if let m = parseJSONDict(line), m["result"] != nil || m["error"] != nil, let id = m["id"] { lock.withLock { pending[fd]?[key(id)] = nil } }
+                    FileHandle.standardOutput.write(line + Data([0x0a])); return true
+                }
+                let orphaned = lock.withLock { () -> [String: Any] in if sock == fd { sock = nil }; return pending.removeValue(forKey: fd) ?? [:] }
+                close(fd)
+                // A daemon that exits mid-call (crash or restart) would otherwise leave the caller waiting forever.
+                for id in orphaned.values {
+                    _ = writeLine(1, ["jsonrpc": "2.0", "id": id, "error": ["code": -32000, "message": "The mac-cu daemon stopped before answering; the action may already have been delivered. Check the target state before retrying."]])
+                }
             }
             return fd
         }
@@ -448,8 +457,10 @@ func runClient() -> Never {
         var sent = false
         for _ in 0..<2 where !sent {
             guard let fd = connection() else { break }
+            let id = parseJSONDict(line)?["id"]
+            if let id { lock.withLock { pending[fd, default: [:]][key(id)] = id } }
             sent = writeAll(fd, line + Data([0x0a]))
-            if !sent { lock.withLock { if sock == fd { sock = nil } } }
+            if !sent { lock.withLock { if sock == fd { sock = nil }; if let id { pending[fd]?[key(id)] = nil } } }
         }
         if !sent, let id = parseJSONDict(line)?["id"] {
             _ = writeLine(1, ["jsonrpc": "2.0", "id": id, "error": ["code": -32000, "message": "mac-cu could not reach its daemon (see stderr). Run setup.py."]])

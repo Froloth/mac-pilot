@@ -61,3 +61,7 @@ Use the same `device allow` and `xctestStart` through `xctestStop` API on a pair
 The iPhone uses USB loopback. watchOS restricts low-level networking, and the paired watch has its own Xcode destination. For the watch, exchange authenticated, sequence-bound records in the development-signed runner's own session directory using Xcode's device file service. Start one test per session. Reject incomplete records before dispatch. A missing reply after submission MUST end the session with uncertain delivery. Stop and idle expiry release the runner. Verify an authenticated ping and a visible postcondition after an element tap on the selected physical watch.
 
 [Apple watchOS UI testing](https://developer.apple.com/documentation/watchos-apps/setting-up-tests-for-your-watchos-app) · [Apple watchOS networking restrictions](https://developer.apple.com/documentation/technotes/tn3135-low-level-networking-on-watchos)
+
+## Network transport for iPhone and iPad
+
+An iPhone or iPad that is paired on the network has no `usbmuxd` path to the runner's loopback listener. Opening a listener on the device's network interfaces would expose the runner to the local network. Instead, the runner uses the watch's exchange: authenticated, sequence-bound request and reply files in its own data container, moved by the paired CoreDevice file service. MacPilot sets `MACPILOT_TRANSPORT=files` for a device that is not wired. `prepare.py` records `"network": "files-v1"` so an older runner build is refused rather than left waiting.
