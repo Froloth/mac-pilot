@@ -7,7 +7,7 @@ Codex와 Claude Code용 Mac 자동화·iOS 시뮬레이터 독립 프로젝트�
 ## 설치
 
 ```sh
-codex plugin marketplace add oozoofrog/mac-pilot --ref main
+codex plugin marketplace add Froloth/mac-pilot --ref main
 codex plugin add mac-computer-use@mac-pilot
 codex plugin add simulator-pilot@mac-pilot
 codex plugin list --json

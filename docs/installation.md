@@ -1,6 +1,6 @@
 # Installation and migration
 
-Register `oozoofrog/mac-pilot` from main and install only the packages you need, using the [README commands](../README.md#install). For a local checkout, use `codex plugin marketplace add "$PWD"` from this repository root and inspect the selected source before installing.
+Register `Froloth/mac-pilot` from main and install only the packages you need, using the [README commands](../README.md#install). For a local checkout, use `codex plugin marketplace add "$PWD"` from this repository root and inspect the selected source before installing.
 
 Previous `@oozoofrog-plugin` installations should be replaced by the corresponding `@mac-pilot` Plugin using the host's Plugin manager. Install one copy of each skill; do not leave duplicate active versions. A marketplace move alone does not remove existing installations or rewrite another account's configuration.
 

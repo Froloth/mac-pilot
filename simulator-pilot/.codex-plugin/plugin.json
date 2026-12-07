@@ -6,7 +6,7 @@
     "name": "KakaoTalk iOS Team"
   },
   "skills": "./skills/",
-  "repository": "https://github.com/oozoofrog/mac-pilot",
+  "repository": "https://github.com/Froloth/mac-pilot",
   "interface": {
     "displayName": "Simulator Pilot",
     "shortDescription": "iOS Simulator launch, logs, controls and verification",

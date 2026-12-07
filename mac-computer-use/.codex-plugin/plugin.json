@@ -6,7 +6,7 @@
     "name": "KakaoTalk iOS Team"
   },
   "skills": "./skills/",
-  "repository": "https://github.com/oozoofrog/mac-pilot",
+  "repository": "https://github.com/Froloth/mac-pilot",
   "interface": {
     "displayName": "Mac Computer Use",
     "shortDescription": "Operate Mac apps, browsers, web views, iPhone, iPad and Apple Watch",

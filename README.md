@@ -7,7 +7,7 @@ English | [한국어](README.ko.md)
 ## Install
 
 ```sh
-codex plugin marketplace add oozoofrog/mac-pilot --ref main
+codex plugin marketplace add Froloth/mac-pilot --ref main
 codex plugin add mac-computer-use@mac-pilot
 codex plugin add simulator-pilot@mac-pilot
 codex plugin list --json
@@ -16,7 +16,7 @@ codex plugin list --json
 For Claude Code:
 
 ```text
-/plugin marketplace add oozoofrog/mac-pilot
+/plugin marketplace add Froloth/mac-pilot
 /plugin install mac-computer-use@mac-pilot
 /plugin install simulator-pilot@mac-pilot
 ```

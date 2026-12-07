@@ -6,7 +6,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 ROOT, NAMES = Path(__file__).resolve().parents[1], ('mac-computer-use', 'simulator-pilot')
-REPOSITORY = 'https://github.com/oozoofrog/mac-pilot'
+REPOSITORY = 'https://github.com/Froloth/mac-pilot'
 EXCLUDED = {'__pycache__', 'browser-profile', 'always-allow.txt', '.DS_Store'}
 
 def distributable(path: str) -> bool:
