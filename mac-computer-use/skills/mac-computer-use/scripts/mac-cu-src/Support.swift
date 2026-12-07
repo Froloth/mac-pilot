@@ -22,6 +22,33 @@ func textResult(_ text: String, isError: Bool = false) -> [String: Any] {
     return out
 }
 
+// MARK: - Action effect (structuredContent only; content[].text stays unchanged)
+
+/// Closed vocabulary for what mac-cu itself established about a mutating call.
+enum ActionEffect: String { case confirmed, partial, unverifiable, refused }
+
+/// The only follow-up mac-cu suggests. It is always a read-only observation: no input, foreground, receipt or chain.
+enum SafeNextCall {
+    case getAppState(app: String, screenshot: Bool)
+    var json: [String: Any] {
+        switch self {
+        case let .getAppState(app, shot):
+            var arguments: [String: Any] = ["app": app]; if shot { arguments["screenshot"] = true }
+            return ["tool": "get_app_state", "arguments": arguments]
+        }
+    }
+}
+
+/// Merges `effect`, a short `hint` and (refusals only) a read-only `next_call` into structuredContent, keeping its other keys and `isError`.
+func withEffect(_ result: [String: Any], _ effect: ActionEffect, hint: String? = nil, next: SafeNextCall? = nil) -> [String: Any] {
+    var out = result, info = result.dict("structuredContent") ?? [:]
+    info["effect"] = effect.rawValue
+    if let hint, !hint.isEmpty { info["hint"] = String(hint.prefix(200)) }
+    if effect == .refused, let next { info["next_call"] = next.json }
+    out["structuredContent"] = info
+    return out
+}
+
 func parseJSON(_ data: Data) -> Any? { try? JSONSerialization.jsonObject(with: data) }
 func parseJSONDict(_ data: Data) -> [String: Any]? { parseJSON(data) as? [String: Any] }
 func encodeJSON(_ value: Any, pretty: Bool = false) -> Data? {

@@ -23,6 +23,8 @@ Approval first: [setup.md](setup.md#approval).
 | `drag` | `x`,`y`,`to_x`,`to_y` | Drag between screenshot points. |
 | `wait` | `seconds` | Up to 10. |
 
+`get_app_state` accepts an optional `"query"` filter; filtered reads do not update delta/retry baselines. `click_at`/`drag` accept an optional `capture_id` (from `structuredContent.capture_id`).
+
 3. **Use latest numbers.** Numbers stay stable while the same window stays in front, and reset when the front window changes. Always use numbers from the newest result for that app.
 4. **Check** the result in the returned tree before answering.
 5. **Foreground retry (auto mode).** Try one reversible action in background. If unclear, re-read with `get_app_state`. If the target still needs it, resend with current element number, the returned `receipt`, `foreground:true`, `expected` and `observed`. Receipt: valid once, 30 s, same connection and window. A different control or action needs a new attempt. Save/submit with uncertain outcome: reconcile saved state before acting again.

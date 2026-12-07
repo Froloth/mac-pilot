@@ -36,6 +36,15 @@ private final class CancellationFlag: @unchecked Sendable {
     var isCancelled: Bool { lock.withLock { cancelled } }
 }
 
+private final class FakeAX {
+    let role: String, subrole: String?, id: String?, kids: [FakeAX]
+    weak var parent: FakeAX?
+    init(_ role: String, _ subrole: String? = nil, id: String? = nil, kids: [FakeAX] = []) {
+        self.role = role; self.subrole = subrole; self.id = id; self.kids = kids
+        kids.forEach { $0.parent = self }
+    }
+}
+
 private func require(_ condition: Bool, _ label: String) {
     if !condition { fatalError(label) }
 }
@@ -55,6 +64,8 @@ private func expectError(_ fragment: String, _ run: () throws -> Void) {
     static func main() throws {
         checkProtectedTargets()
         checkFocusedSecureFields()
+        checkCredentialSheets()
+        checkCredentialSheetInput()
         checkPhysicalApprovalTargets()
         try checkAuthorizationReply()
         try checkBrokerFailures()
@@ -149,6 +160,69 @@ private func expectError(_ fragment: String, _ run: () throws -> Void) {
             }
         }
         print("PASS type_text and press_key reject focused secure roles and subroles on both AX roots")
+    }
+
+    static func checkCredentialSheets() {
+        let probe = CredentialProbe<FakeAX>(role: { $0.role }, subrole: { $0.subrole }, identifier: { $0.id },
+                                            children: { $0.kids }, parent: { $0.parent })
+        let ok = FakeAX("AXButton"), alert = FakeAX("AXSheet", kids: [FakeAX("AXStaticText"), ok, FakeAX("AXButton")])
+        let saveName = FakeAX("AXTextField")
+        let save = FakeAX("AXSheet", kids: [saveName, FakeAX("AXPopUpButton"), FakeAX("AXScrollArea", kids: [FakeAX("AXOutline", kids: [FakeAX("AXRow")])]), FakeAX("AXButton")])
+        let pageSecure = FakeAX("AXSecureTextField")
+        let window = FakeAX("AXWindow", "AXStandardWindow", kids: [FakeAX("AXGroup", kids: [pageSecure]), alert])
+        for (sheet, label) in [(alert, "Alert"), (save, "Save")] {
+            require(!isCredentialSheet(sheet, probe), "\(label) sheet is ordinary")
+        }
+        require(credentialSheet(containing: ok, probe) == nil && credentialSheet(containing: saveName, probe) == nil, "ordinary sheet controls stay operable")
+        require(!isCredentialSheet(window, probe) && credentialSheet(containing: pageSecure, probe) == nil, "standard window keeps only the secure-field guard")
+
+        let signIn = FakeAX("AXButton")
+        let login = FakeAX("AXSheet", kids: [FakeAX("AXGroup", kids: [FakeAX("AXTextField"), FakeAX("AXSecureTextField")]), signIn])
+        require(isCredentialSheet(login, probe) && credentialSheet(containing: signIn, probe) === login, "sheet with secure field is a credential sheet")
+        require(isCredentialSheet(FakeAX("AXSheet", kids: [FakeAX("AXTextField", "AXSecureTextField")]), probe), "secure subrole marks credential sheet")
+        require(isCredentialSheet(FakeAX("AXWindow", "AXDialog", kids: [FakeAX("AXSecureTextField")]), probe), "dialog window with secure field")
+        require(isCredentialSheet(FakeAX("AXSheet", id: "LAAuthenticationSheet"), probe), "authentication identifier marks credential sheet")
+        require(!isCredentialSheet(FakeAX("AXSheet", id: "ExportOptionsSheet"), probe), "unrelated identifier stays ordinary")
+        let nestedButton = FakeAX("AXButton")
+        let dialog = FakeAX("AXWindow", "AXDialog", kids: [FakeAX("AXSecureTextField"), FakeAX("AXSheet", kids: [nestedButton])])
+        require(credentialSheet(containing: nestedButton, probe) === dialog, "ordinary sheet nested in credential dialog stays blocked")
+        print("PASS credential sheets detected; Alert, Save and standard windows stay ordinary")
+    }
+
+    static func checkCredentialSheetInput() {
+        let session = Session(app: .current), me = session.app.processIdentifier
+        // Fake nodes are app elements of unused negative PIDs, matched by CFEqual (AXUIElementGetPid rejects them).
+        struct Node { let role: String; var parent: pid_t?; var kids: [pid_t] = [] }
+        let tree: [pid_t: Node] = [
+            -11: Node(role: "AXSheet", parent: nil, kids: [-12, -13, -14]), -12: Node(role: "AXButton", parent: -11),
+            -13: Node(role: "AXSecureTextField", parent: -11), -14: Node(role: "AXTextField", parent: -11),
+            -20: Node(role: "AXSheet", parent: nil, kids: [-21, -22]), -21: Node(role: "AXTextField", parent: -20),
+            -22: Node(role: "AXButton", parent: -20),
+        ]
+        func ax(_ pid: pid_t) -> AXUIElement { AXUIElementCreateApplication(pid) }
+        func mock(focus: pid_t) -> (AXUIElement, String) -> CFTypeRef? {
+            return { node, attribute in
+                if CFEqual(node, session.root) || CFEqual(node, ax(me)) { return attribute == kAXFocusedUIElementAttribute ? ax(focus) : nil }
+                guard let n = tree.first(where: { CFEqual(node, ax($0.key)) })?.value else { return nil }
+                switch attribute {
+                case kAXRoleAttribute: return n.role as CFString
+                case kAXParentAttribute: return n.parent.map(ax)
+                case kAXChildrenAttribute: return n.kids.map(ax) as CFArray
+                default: return nil
+                }
+            }
+        }
+        session.elementByID = [0: ax(-12), 1: ax(-22)]
+        for type in ["click", "perform", "set_value", "scroll"] {
+            expectError("credential or authentication sheet") {
+                _ = try run(["type": type, "element": 0, "action": "AXPress", "text": "x"], session: session, readAX: mock(focus: -14))
+            }
+        }
+        for action in [["type": "type_text", "text": "x"], ["type": "press_key", "key": "x"]] {
+            expectError("credential or authentication sheet") { _ = try run(action, session: session, readAX: mock(focus: -14)) }
+        }
+        expectError("Unknown key") { _ = try run(["type": "press_key", "key": "invalid-key"], session: session, readAX: mock(focus: -21)) }
+        print("PASS click, perform, set_value and keyboard refuse credential sheets before dispatch; ordinary sheet keys pass the guard")
     }
 
     static func checkPhysicalApprovalTargets() {

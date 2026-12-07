@@ -2,7 +2,12 @@
 import AppKit
 
 let bundleVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0"
-struct ToolError: Error { let message: String; init(_ message: String) { self.message = message } }
+struct ToolError: Error {
+    let message: String
+    /// The target or capture the caller observed is out of date; nothing was dispatched.
+    var stale = false
+    init(_ message: String, stale: Bool = false) { self.message = message; self.stale = stale }
+}
 let bundledAllowList = (Bundle.main.resourceURL ?? URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent())
     .appendingPathComponent("always-allow.txt")
 let savedAllowList = FileManager.default.homeDirectoryForCurrentUser
@@ -96,7 +101,7 @@ let actionSchema = obj([
     "seconds": n("wait: max 10."), "button": s(e: ["left", "right"]),
     "direction": s(e: ["up", "down", "left", "right"]), "pages": n(),
     "action": s(), "path": ["type": "array", "items": s(), "description": "menu titles, outermost first"],
-    "x": n(), "y": n(), "to_x": n(), "to_y": n(),
+    "x": n(), "y": n(), "to_x": n(), "to_y": n(), "capture_id": s(),
 ], req: ["type"])
 
 private let gestureFrames: [String: Any] = [
@@ -112,7 +117,7 @@ private let gestureFrames: [String: Any] = [
 let tools: [[String: Any]] = [
     toolDef("get_app_state", "Mac accessibility: read approved window, popover and status items before act; honor denial. Use latest AX numbers or top-left screenshot pixels.", [
         "app": s("Name/bundle ID."), "chain": s("Focus ID; reads do not renew."),
-        "screenshot": b(), "guides": guidesP,
+        "screenshot": b(), "guides": guidesP, "query": s(),
     ], req: ["app"]),
     toolDef("act", "Mac AX/mouse/keyboard: ordered actions stop on failure. Auto foreground retry requires one safe, confirmed ineffective background action, get_app_state readback and matching single-use receipt; background-only refuses.", [
         "app": s(), "actions": ["type": "array", "items": actionSchema], "tree": treeP,
@@ -170,6 +175,8 @@ let tools: [[String: Any]] = [
     ]),
 ]
 
+let serverInstructions = "Read with get_app_state before act and use only its latest numbers, coordinates and capture_id; honor refusals, check structuredContent.effect, never automate credentials."
+
 // MARK: - Permissions and JSON-RPC dispatch
 
 var askedForAccessibility = false, askedForScreenRecording = false
@@ -214,9 +221,17 @@ func callTool(_ name: String, _ args: [String: Any]) -> [String: Any] {
         case "decide": return try decideTool(args)
         default: throw ToolError("Unknown tool \(name).")
         }
-    } catch let e as ToolError { return textResult(e.message, isError: true) }
-      catch { return textResult("\(error)", isError: true) }
+    } catch let e as ToolError {
+        // A read-only follow-up only for a stale target of an ordinary background act; never for protected
+        // targets, user denials, chains or receipt-gated foreground retries.
+        let app = args.str("app") ?? "", actions = args.dicts("actions") ?? []
+        let safe = e.stale && name == "act" && !app.isEmpty && args.bool("foreground") != true && args["receipt"] == nil && args["chain"] == nil
+        let coords = actions.contains { ["click_at", "drag"].contains($0.str("type") ?? "") }
+        return withEffect(textResult(e.message, isError: true), .refused, hint: e.stale ? staleHint : nil,
+                          next: safe ? .getAppState(app: app, screenshot: coords) : nil)
+    } catch { return withEffect(textResult("\(error)", isError: true), .refused) }
 }
+let staleHint = "Read the window again with get_app_state and use its current numbers, capture_id and coordinates."
 
 func handle(_ req: [String: Any]) -> [String: Any]? {
     guard let method = req.str("method"), let id = req["id"] else { return nil }
@@ -225,7 +240,8 @@ func handle(_ req: [String: Any]) -> [String: Any]? {
     switch method {
     case "initialize":
         reply["result"] = ["protocolVersion": params.str("protocolVersion") ?? "2025-06-18",
-                           "capabilities": ["tools": [:]], "serverInfo": ["name": "mac-cu", "version": bundleVersion]]
+                           "capabilities": ["tools": [:]], "serverInfo": ["name": "mac-cu", "version": bundleVersion],
+                           "instructions": serverInstructions]
     case "tools/list": reply["result"] = ["tools": tools]
     case "tools/call": reply["result"] = callTool(params.str("name") ?? "", params.dict("arguments") ?? [:])
     case "ping": reply["result"] = [String: Any]()

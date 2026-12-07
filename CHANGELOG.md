@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- 데스크톱·브라우저 안전 가드를 보강했다. 보호 대상 앱은 하드 차단하고, `AXSecureTextField`와 자격 증명 시트에는 입력을 보내지 않는다. 브라우저 `click`은 다른 요소가 가린 요소를 전송 전에 거부한다.
+- Chrome 확장에 `storage` 권한을 추가했다. 확장 프로필 ID를 저장하는 데만 쓴다. 확장을 다시 불러와 권한을 승인해야 한다.
 - 실물 iPhone `device tap`·`swipe`가 입력을 보낸 뒤 응답하지 않던 문제를 고쳤다. 1.8.0부터 CoreDevice 완료 확인 블록을 non-escaping으로 넘겨 mac-cu 데몬이 `SIGTRAP`으로 종료됐다. 이제 탭이 1초 안에 반환된다.
 - mac-cu MCP 클라이언트는 데몬이 호출 도중 종료되면 대기 중인 요청마다 오류를 반환한다. 이전에는 호출이 끝나지 않았다.
 - 실물 기기 XCTest의 1.8.0 회귀 두 가지를 고쳤다. `xctestStatus`가 `xcodebuild` 실행 중에 데몬을 종료시켰고, 러너가 세션 환경 변수를 받지 못해 ready에 도달하지 못했다.

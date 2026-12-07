@@ -9,21 +9,41 @@ let quietActions: Set<String> = ["AXShowMenu", "AXScrollToVisible"]
 private func rawAXAttribute(_ el: AXUIElement, _ name: String) -> CFTypeRef? {
     var r: CFTypeRef?; return AXUIElementCopyAttributeValue(el, name as CFString, &r) == .success ? r : nil
 }
-private func secureField(role: String?, subrole: String?) -> Bool {
-    role?.caseInsensitiveCompare("AXSecureTextField") == .orderedSame
-        || subrole?.range(of: "Secure", options: .caseInsensitive) != nil
-}
+private func secureField(role: String?, subrole: String?) -> Bool { isSecureTextRole(role: role, subrole: subrole) }
 private func secureField(_ element: AXUIElement, readAX: (AXUIElement, String) -> CFTypeRef? = rawAXAttribute) -> Bool {
     secureField(role: readAX(element, kAXRoleAttribute) as? String,
                 subrole: readAX(element, kAXSubroleAttribute) as? String)
 }
-private func checkFocusedTextInput(_ session: Session, readAX: (AXUIElement, String) -> CFTypeRef?) throws {
+func axCredentialProbe(_ readAX: @escaping (AXUIElement, String) -> CFTypeRef? = rawAXAttribute) -> CredentialProbe<AXUIElement> {
+    CredentialProbe(role: { readAX($0, kAXRoleAttribute) as? String }, subrole: { readAX($0, kAXSubroleAttribute) as? String },
+                    identifier: { readAX($0, kAXIdentifierAttribute) as? String },
+                    children: { readAX($0, kAXChildrenAttribute) as? [AXUIElement] ?? [] }, parent: { element(readAX($0, kAXParentAttribute)) })
+}
+private func checkNotCredential(_ node: AXUIElement?, readAX: (AXUIElement, String) -> CFTypeRef?) throws {
+    try withoutActuallyEscaping(readAX) { try axCheck(credentialSheet(containing: node, axCredentialProbe($0)) == nil, credentialSheetRefusal) }
+}
+/// Secure focus refuses on every call. With `full`, the focused element must also sit outside a credential sheet (or a modal
+/// one on the focused window) and, for background input, inside the window the caller observed.
+private func checkFocusedTextInput(_ session: Session, readAX: (AXUIElement, String) -> CFTypeRef?, full: Bool = false) throws {
     let appElement = AXUIElementCreateApplication(session.app.processIdentifier)
+    var found: AXUIElement?
     for root in [session.root, appElement] {
-        if let focused = element(readAX(root, kAXFocusedUIElementAttribute)), secureField(focused, readAX: readAX) {
-            throw ToolError("mac-cu cannot send keyboard input to a focused secure text field.")
+        if let focused = element(readAX(root, kAXFocusedUIElementAttribute)) {
+            if secureField(focused, readAX: readAX) { throw ToolError("mac-cu cannot send keyboard input to a focused secure text field.") }
+            found = found ?? focused
         }
     }
+    guard full else { return }
+    try checkNotCredential(found, readAX: readAX)
+    try withoutActuallyEscaping(readAX) { ra in
+        let probe = axCredentialProbe(ra)
+        if let w = element(ra(session.root, kAXFocusedWindowAttribute)) {
+            try axCheck(!([w] + probe.children(w)).contains { isCredentialSheet($0, probe) }, credentialSheetRefusal)
+        }
+    }
+    guard realDesktopInput == nil, let observed = session.stateWindow else { return }
+    let inWindow = found.map { belongsToWindow($0, observed) } ?? (frontWindow(of: session) == observed)
+    if !inWindow { throw ToolError("Keyboard focus left the window read by get_app_state. Read it again before typing.", stale: true) }
 }
 func attribute(_ el: AXUIElement, _ name: String) -> CFTypeRef? {
     if name == kAXValueAttribute, secureField(el) { return nil }
@@ -41,8 +61,10 @@ func flag(_ el: AXUIElement, _ name: String) -> Bool? { (attribute(el, name) as?
 func children(_ el: AXUIElement) -> [AXUIElement] { attribute(el, kAXChildrenAttribute) as? [AXUIElement] ?? [] }
 func axRole(_ n: AXUIElement) -> String? { string(n, kAXRoleAttribute) }
 func element(_ raw: CFTypeRef?) -> AXUIElement? { raw.flatMap { CFGetTypeID($0) == AXUIElementGetTypeID() ? ($0 as! AXUIElement) : nil } }
-@discardableResult func axSet(_ n: AXUIElement, _ name: String, _ v: CFTypeRef) -> AXError { AXUIElementSetAttributeValue(n, name as CFString, v) }
-@discardableResult func axPerform(_ n: AXUIElement, _ a: String) -> AXError { AXUIElementPerformAction(n, a as CFString) }
+/// Input events and AX writes sent so far; act compares it around a failed step to tell refused from partial.
+private(set) var desktopEffects = 0
+@discardableResult func axSet(_ n: AXUIElement, _ name: String, _ v: CFTypeRef) -> AXError { desktopEffects += 1; return AXUIElementSetAttributeValue(n, name as CFString, v) }
+@discardableResult func axPerform(_ n: AXUIElement, _ a: String) -> AXError { desktopEffects += 1; return AXUIElementPerformAction(n, a as CFString) }
 func axCheck(_ ok: Bool, _ msg: @autoclosure () -> String) throws { if !ok { throw ToolError(msg()) } }
 func check(_ err: AXError, _ what: String) throws { try axCheck(err == .success, "\(what) failed (AXError \(err.rawValue)).") }
 func axNeed<T>(_ v: T?, _ msg: @autoclosure () -> String) throws -> T { guard let v else { throw ToolError(msg()) }; return v }
@@ -106,6 +128,13 @@ final class Session {
             elementByID = [:]; for (i, e) in newValue.enumerated() where !CFEqual(e, missingElement) { elementByID[i] = e }
             nextElementID = max(nextElementID, newValue.count)
         }
+    }
+    /// Screenshots with verified geometry, per MCP client (newest last, at most 16). `issuedCaptureID` is the latest read's.
+    struct Capture { let id: String, window: AXUIElement, revision: UUID, bounds: CGRect, scale: CGFloat }
+    var captures: [UUID: [Capture]] = [:], issuedCaptureID: String?
+    func recordCapture(client: UUID, window: AXUIElement, bounds: CGRect) -> String {
+        let id = UUID().uuidString, list = (captures[client] ?? []) + [Capture(id: id, window: window, revision: stateRevision, bounds: bounds, scale: screenshotScale)]
+        captures[client] = Array(list.suffix(16)); return id
     }
     var name: String { app.localizedName ?? app.bundleIdentifier ?? "pid \(app.processIdentifier)" }
     init(app: NSRunningApplication) {
@@ -281,9 +310,10 @@ func state(of session: Session, screenshot: Bool, guides: Bool = false) throws -
 
 /// `commit` records the tree as shown to the agent. `delta` sends only the changes since that tree
 /// when the window is the same and the changes are few; otherwise the full tree.
-func state(of session: Session, screenshot: Bool, guides: Bool, delta: Bool, commit: Bool) throws -> [[String: Any]] {
-    let window = frontWindow(of: session)
-    (session.stateRevision, session.stateWindow, session.stateBounds) = (UUID(), window, window.flatMap(frame))
+/// A nonempty `query` keeps only lines whose text (role, title, desc, value, id) contains it, case-insensitively.
+func state(of session: Session, screenshot: Bool, guides: Bool, delta: Bool, commit: Bool, query: String = "") throws -> [[String: Any]] {
+    let window = frontWindow(of: session), q = query.lowercased()
+    (session.stateRevision, session.stateWindow, session.stateBounds, session.issuedCaptureID) = (UUID(), window, window.flatMap(frame), nil)
     var rows: [TreeRow] = []
     if let window { render(window, rows: &rows) }
     let windowCount = rows.count
@@ -296,7 +326,11 @@ func state(of session: Session, screenshot: Bool, guides: Bool, delta: Bool, com
     let clientID = currentSession?.activityID
     let shown: (window: AXUIElement?, lines: [RenderedLine]) = clientID.flatMap { session.lastRenderedByClient[$0] } ?? (nil, [])
     if commit, let clientID { session.lastRenderedByClient[clientID] = (window, rendered) }
+    let kept = q.isEmpty ? Array(rendered.indices) : rendered.indices.filter { rendered[$0].line.lowercased().contains(q) }
+    let queryLine = kept.isEmpty ? "No element matches \"\(query)\". Read without query for the full tree."
+        : "\(kept.count) of \(rows.count) elements match \"\(query)\"; their numbers work in act."
     guard let window else {
+        if !q.isEmpty { return [["type": "text", "text": ([queryLine] + kept.map { lines[$0].trimmingCharacters(in: .whitespaces) }).joined(separator: "\n")]] }
         let menus = element(attribute(session.root, kAXMenuBarAttribute)).map(menuItems) ?? []
         let hdr = lines.isEmpty
             ? "App: \(session.name) has no window. Use a menu action to open one, for example {\"type\": \"menu\", \"path\": [\"File\", \"New\"]}. Menus: \(quotedTitles(menus))."
@@ -314,13 +348,17 @@ func state(of session: Session, screenshot: Bool, guides: Bool, delta: Bool, com
     }
     let bounds = session.stateBounds ?? .zero, frames: [CGRect?] = guides ? rows.prefix(windowCount).map { frame($0.node) } : []
     let allBoxes = guideBoxes(frames, within: bounds, numbers: Array(ids.prefix(windowCount))), boxes = Array(allBoxes.prefix(maxGuideBoxes))
-    let jpeg = screenshot ? capture(session: session, window: window, guides: guides ? boxes : nil) : nil
+    let shot = screenshot ? captureWindow(session: session, window: window, guides: guides ? boxes : nil) : nil, jpeg = shot?.jpeg
+    if let shot, shot.verified, let clientID, let bounds = session.stateBounds {
+        session.issuedCaptureID = session.recordCapture(client: clientID, window: window, bounds: bounds)
+    }
     if guides {
         if jpeg == nil { session.screenshotScale = 1; header.append("@x,y w×h are window points from the top left.") }
         for (i, r) in frames.enumerated() where r != nil { lines[i] += guideSuffix(pixelRect(r!, window: bounds, scale: session.screenshotScale)) }
         if allBoxes.count > maxGuideBoxes { header.append("Boxes (on the picture and on the window) for the first \(maxGuideBoxes) elements.") }
         if modes()["show"] != "off" { showGuides(boxes, pid: session.pid) }
     }
+    if !q.isEmpty { header[1] = queryLine; lines = kept.map { lines[$0].trimmingCharacters(in: .whitespaces) } }
     var text = (header + lines).joined(separator: "\n")
     guard screenshot else { return [["type": "text", "text": text]] }
     guard let jpeg else { return [["type": "text", "text": text], ["type": "text", "text": noScreenshot("No screenshot: the window was not found for a picture.")]] }
@@ -333,25 +371,31 @@ private func windowList(_ option: CGWindowListOption, pid: pid_t) -> [[String: A
 }
 private func windowBounds(_ info: [String: Any]) -> CGRect? { (info[kCGWindowBounds as String] as? NSDictionary).flatMap { CGRect(dictionaryRepresentation: $0) } }
 
+private let axWindowID = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "_AXUIElementGetWindow")
+    .map { unsafeBitCast($0, to: (@convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError).self) }
+
 func capture(session: Session, window: AXUIElement, guides: [GuideBox]? = nil) -> String? {
+    captureWindow(session: session, window: window, guides: guides)?.jpeg
+}
+/// The CG window is the AX window's own CGWindowID, else the single same-process window with identical bounds; never an
+/// unrelated window. `verified` means its CG bounds equal the AX frame, so picture pixels map onto the window.
+func captureWindow(session: Session, window: AXUIElement, guides: [GuideBox]? = nil) -> (jpeg: String, verified: Bool)? {
     guard (try? checkProtectedApp(session.app)) != nil, let bounds = frame(window) else { return nil }
     let popover = axRole(window) == kAXPopoverRole
-    let windows = windowList(popover ? .optionOnScreenOnly : .optionAll, pid: session.pid).filter { popover || ($0[kCGWindowLayer as String] as? Int) == 0 }
-    var popoverID: CGWindowID?
-    if popover, let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "_AXUIElementGetWindow") {
-        let fn = unsafeBitCast(sym, to: (@convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError).self)
-        var id = kCGNullWindowID; if fn(window, &id) == .success, id != kCGNullWindowID { popoverID = id }
-    }
-    let target = popoverID.flatMap { id in windows.first { $0[kCGWindowNumber as String] as? CGWindowID == id } }
-        ?? windows.first { windowBounds($0) == bounds } ?? (popover ? nil : windows.first)
+    let all = windowList(popover ? .optionOnScreenOnly : .optionAll, pid: session.pid)
+    var cgID = kCGNullWindowID; _ = axWindowID?(window, &cgID)
+    let sameBounds = all.filter { (popover || ($0[kCGWindowLayer as String] as? Int) == 0) && windowBounds($0) == bounds }
+    let target = (cgID == kCGNullWindowID ? nil : all.first { $0[kCGWindowNumber as String] as? CGWindowID == cgID })
+        ?? (sameBounds.count == 1 ? sameBounds.first : nil)
     guard let target, let number = target[kCGWindowNumber as String] as? Int, let winFrame = windowBounds(target) else { return nil }
     let file = FileManager.default.temporaryDirectory.appendingPathComponent("mac-cu-\(getpid())-window.png")
     defer { try? FileManager.default.removeItem(at: file) }
     guard shell("/usr/sbin/screencapture", ["-l", String(number), "-x", "-o", "-t", "png", file.path], timeout: 5).status == 0,
           let image = NSImage(contentsOf: file)?.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
     let size = popover ? bounds.size : winFrame.size, scale = min(1, 1280 / max(size.width, 1)); session.screenshotScale = scale
-    return try? jpegBase64(image, size: CGSize(width: size.width * scale, height: size.height * scale),
-                           guides: guides?.map { GuideBox(number: $0.number, rect: pixelRect($0.rect, window: bounds, scale: scale)) })
+    return (try? jpegBase64(image, size: CGSize(width: size.width * scale, height: size.height * scale),
+                            guides: guides?.map { GuideBox(number: $0.number, rect: pixelRect($0.rect, window: bounds, scale: scale)) }))
+        .map { ($0, winFrame == bounds) }
 }
 
 // MARK: - Input events
@@ -371,14 +415,14 @@ let setWindowLocation = dlsym(dlopen(nil, RTLD_NOW), "CGEventSetWindowLocation")
     .map { unsafeBitCast($0, to: (@convention(c) (CGEvent, CGPoint) -> Void).self) }
 
 func deliver(_ event: CGEvent, to pid: pid_t) throws {
-    if let owner = realDesktopInput { return try owner.post(event) }
+    if let owner = realDesktopInput { try owner.post(event); desktopEffects += 1; return }
     if event.type != .keyDown && event.type != .keyUp,
        let win = windowList(.optionOnScreenOnly, pid: pid).first(where: { windowBounds($0)?.contains(event.location) == true }),
        let number = win[kCGWindowNumber as String] as? Int64, let bounds = windowBounds(win) {
         event.setIntegerValueField(CGEventField(rawValue: 51)!, value: number)
         setWindowLocation?(event, CGPoint(x: event.location.x - bounds.minX, y: event.location.y - bounds.minY))
     }
-    event.postToPid(pid)
+    event.postToPid(pid); desktopEffects += 1
 }
 func postKey(_ code: CGKeyCode, character: String?, flags: CGEventFlags, pid: pid_t) throws {
     for down in [true, false] {
@@ -436,13 +480,23 @@ func run(_ action: [String: Any], session: Session, readAX: (AXUIElement, String
     func req(_ k: String) throws -> String { try axNeed(action.str(k), "\(type) needs \"\(k)\".") }
     func target(cursor: Bool = true) throws -> (Int, AXUIElement) {
         let i = try axNeed(action["element"] as? Int, "\(type) needs \"element\".")
-        let node = try axNeed(session.elementByID[i], "No element \(i) in the latest tree of \(session.name). Call get_app_state."); if cursor { showCursor(on: node, pid: pid) }; return (i, node)
+        let node = try axNeed(session.elementByID[i], "No element \(i) in the latest tree of \(session.name). Call get_app_state.")
+        try checkNotCredential(node, readAX: readAX)
+        if cursor { showCursor(on: node, pid: pid) }; return (i, node)
     }
     func screenPoint(_ xk: String, _ yk: String) throws -> CGPoint {
         guard let x = action.dbl(xk), let y = action.dbl(yk) else { throw ToolError("\(type) needs \"\(xk)\" and \"\(yk)\".") }
-        let b = try axNeed(frontWindow(of: session).flatMap(frame), "\(session.name) has no window.")
+        let front = try axNeed(frontWindow(of: session), "\(session.name) has no window."), b = try axNeed(frame(front), "\(session.name) has no window.")
+        // Background coordinates belong to the window the caller read; foreground input is checked by its focus owner.
+        if realDesktopInput == nil, session.stateWindow != front || session.stateBounds != b {
+            throw ToolError("The window read by get_app_state is gone, changed or moved. Read it again before using coordinates.", stale: true)
+        }
         let pt = CGPoint(x: b.minX + x / session.screenshotScale, y: b.minY + y / session.screenshotScale)
-        try axCheck(b.contains(pt), "(\(Int(x)), \(Int(y))) is outside the window."); return pt
+        try axCheck(b.contains(pt), "(\(Int(x)), \(Int(y))) is outside the window.")
+        let probe = axCredentialProbe(), hosts = ([front] + children(front)).filter { isCredentialSheet($0, probe) }
+        try axCheck(credentialSheet(containing: hitElement(session.root, at: pt), probe) == nil && !hosts.contains { frame($0)?.contains(pt) == true },
+                    credentialSheetRefusal)
+        return pt
     }
     switch type {
     case "click":
@@ -460,11 +514,12 @@ func run(_ action: [String: Any], session: Session, readAX: (AXUIElement, String
         showCursor(on: node, pid: pid); focus(node)
         try check(axSet(node, kAXValueAttribute, try req("text") as CFString), "set_value \(i)"); return "set_value \(i)"
     case "type_text":
-        try typeText(try req("text"), pid: pid) { try checkFocusedTextInput(session, readAX: readAX) }
+        let text = try req("text"); try checkFocusedTextInput(session, readAX: readAX, full: true)
+        try typeText(text, pid: pid) { try checkFocusedTextInput(session, readAX: readAX) }
         return "type_text"
     case "press_key":
         let key = try req("key")
-        try checkFocusedTextInput(session, readAX: readAX)
+        try checkFocusedTextInput(session, readAX: readAX, full: true)
         try pressKey(key, pid: pid)
         return "press_key \(key)"
     case "select_text":
@@ -581,18 +636,19 @@ func act(_ actions: [[String: Any]], session: Session, foreground asked: Bool, s
     let steps = modes()["show"] == "steps", pid = session.pid
     let previous = frontmostPID().flatMap(NSRunningApplication.init(processIdentifier:)), before = verify == nil ? nil : plainTree(session)
     let held = try foreground ? acquireDesktopFocus(session: session, owner: client, chain: chain, action: actions.first, admission: admission) : nil
-    var log: [String] = [], failed: String?, completed = 0, returned = false
+    var log: [String] = [], failed: String?, completed = 0, returned = false, failedStale = false, failedChanged = false
     realDesktopInput = held; defer { realDesktopInput = nil; if !returned, let held { closeDesktopFocus(held) } }
     if held != nil { log.append("\(session.name) is in front for these actions.") }
     let shown = actions.filter { $0.str("type") != "wait" }; var number = 0
     for action in actions {
         let type = action.str("type")
         if steps && type != "wait" { number += 1; showStep("\(number)/\(shown.count) " + stepText(action, session: session), goal: goal, pid: pid) }
+        let mark = desktopEffects
         do {
             try held?.validate(); log.append(try run(action, session: session)); completed += 1
             if let held, held.id != nil, type != "wait" { held.renew() }
             usleep(["set_value", "type_text", "select_text"].contains(type ?? "") ? 250_000 : 60_000)
-        } catch let e as ToolError { failed = e.message; break }
+        } catch let e as ToolError { failed = e.message; failedStale = e.stale; failedChanged = desktopEffects != mark; break }
     }
     if steps { showStep(failed == nil ? "끝 · 동작 \(shown.count)개" : "멈춤 · 동작이 실패함", goal: goal, pid: pid) }
     usleep(250_000); realDesktopInput = nil
@@ -611,7 +667,11 @@ func act(_ actions: [[String: Any]], session: Session, foreground asked: Bool, s
     var content: [[String: Any]]
     // verify compares and may show the full tree or hide it when sure; clear this client's delta base so the next act never diffs against a pre-verify tree.
     if verify != nil, let clientID = currentSession?.activityID { session.lastRenderedByClient.removeValue(forKey: clientID) }
-    do { content = try state(of: session, screenshot: screenshot, guides: guides, delta: verify == nil && !fullTree, commit: verify == nil) } catch {
+    var captureID: String?
+    do {
+        content = try state(of: session, screenshot: screenshot, guides: guides, delta: verify == nil && !fullTree, commit: verify == nil)
+        captureID = session.issuedCaptureID
+    } catch {
         failed = failed ?? "Could not read the resulting state: \(error)"
         if let held { closeDesktopFocus(held) }
         content = [["type": "text", "text": "Inspect state before repeating any actions."]]
@@ -620,6 +680,7 @@ func act(_ actions: [[String: Any]], session: Session, foreground asked: Bool, s
         content[0]["text"] = verifiedText(verify, tree: content[0].str("text") ?? "", before: before, session: session, window: window, decorated: screenshot || guides)
     }
     var details: [String: Any] = ["completed": completed]
+    if let captureID { details["capture_id"] = captureID }
     if failed != nil {
         details["skipped"] = max(0, actions.count - completed - 1); if completed < actions.count { details["failedStep"] = completed + 1 }
         log.append("Completed \(completed) of \(actions.count) steps; inspect any partial effect before retrying.")
@@ -630,5 +691,11 @@ func act(_ actions: [[String: Any]], session: Session, foreground asked: Bool, s
     }
     content[0]["text"] = (log + (failed.map { ["Stopped: \($0)"] } ?? [])).joined(separator: "\n") + "\n\n" + (content[0].str("text") ?? "")
     var result: [String: Any] = ["content": content, "structuredContent": details]
-    if failed != nil { result["isError"] = true }; returned = true; return result
+    if failed != nil { result["isError"] = true }; returned = true
+    // mac-cu does not read back the intended effect of a completed act, so success stays unverifiable.
+    guard failed != nil else { return withEffect(result, .unverifiable) }
+    if completed > 0 || failedChanged { return withEffect(result, .partial) }
+    let app = session.app.bundleIdentifier ?? session.name, safe = failedStale && !foreground && admission == nil
+    return withEffect(result, .refused, hint: failedStale ? staleHint : nil,
+                      next: safe ? .getAppState(app: app, screenshot: actions.contains { ["click_at", "drag"].contains($0.str("type") ?? "") }) : nil)
 }

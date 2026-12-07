@@ -4,8 +4,8 @@ import CryptoKit
 
 private func focusedWindow(_ root: AXUIElement) -> AXUIElement? { element(attribute(root, kAXFocusedWindowAttribute)) }
 private func descendsFrom(_ node: AXUIElement?, _ anc: AXUIElement) -> Bool { ancestor(node, limit: 32) { $0 == anc } != nil }
-private func belongsToWindow(_ c: AXUIElement, _ w: AXUIElement) -> Bool { ancestor(c, limit: maxDepth) { $0 == w || element(attribute($0, kAXWindowAttribute)) == w } != nil }
-private func hitElement(_ root: AXUIElement, at pt: CGPoint) -> AXUIElement? {
+func belongsToWindow(_ c: AXUIElement, _ w: AXUIElement) -> Bool { ancestor(c, limit: maxDepth) { $0 == w || element(attribute($0, kAXWindowAttribute)) == w } != nil }
+func hitElement(_ root: AXUIElement, at pt: CGPoint) -> AXUIElement? {
     var hit: AXUIElement?; return AXUIElementCopyElementAtPosition(root, Float(pt.x), Float(pt.y), &hit) == .success ? hit : nil
 }
 
@@ -180,13 +180,13 @@ private func desktopCheckSnapshot(_ client: AgentSession, _ session: Session, _ 
     guard actions.contains(where: { $0["element"] != nil || usesCoordinates($0) }) else { return }
     guard let snap = desktopSnapshots[session.pid], snap.owner == client.activityID, snap.session === session,
           !session.app.isTerminated, snap.window == frontWindow(of: session), snap.revision == session.stateRevision else {
-        throw ToolError("The target snapshot changed. Call get_app_state and use its current targets.")
+        throw ToolError("The target snapshot changed. Call get_app_state and use its current targets.", stale: true)
     }
     for action in actions where action["element"] != nil {
         try axCheck((action["element"] as? Int).map { session.elementByID[$0] != nil } == true, "An element number is outside the current snapshot. Call get_app_state before sending input.")
     }
     let badGeo = actions.contains(where: usesCoordinates) && (snap.bounds == nil || snap.scale != session.screenshotScale || snap.bounds != snap.window.flatMap(frame))
-    try axCheck(!badGeo, "The target window geometry changed. Read its screenshot again before using coordinates.")
+    if badGeo { throw ToolError("The target window geometry changed. Read its screenshot again before using coordinates.", stale: true) }
 }
 
 private func desktopRecordSnapshot(_ client: AgentSession, _ session: Session, observed: Bool) {
@@ -208,6 +208,7 @@ private func hitControl(_ s: Session, _ b: CGRect, _ a: [String: Any], x: String
 private func desktopPrepareAttempt(_ client: AgentSession, _ session: Session, _ actions: [[String: Any]]) -> DesktopAttempt? {
     guard actions.count == 1, var action = actions.first, let kind = action.str("type"),
           !session.app.isTerminated, (try? desktopCheckSnapshot(client, session, actions)) != nil else { return nil }
+    action["capture_id"] = nil // a retry may cite a newer picture of the same geometry
     let window = frontWindow(of: session), controls: [AXUIElement]
     switch kind {
     case "click", "set_value", "select_text", "scroll", "perform":
@@ -246,7 +247,28 @@ private func desktopConsumeAttempt(_ client: AgentSession, _ session: Session, _
     desktopAttempts[session.pid] = nil; return attempt
 }
 
+/// A `capture_id` on click_at/drag must be this client's picture of the current front window, from the latest read,
+/// at the current bounds and scale, with every endpoint inside it. Omitting it keeps the previous behavior.
+func desktopCheckCaptures(_ client: AgentSession, _ session: Session, _ actions: [[String: Any]]) throws {
+    for action in actions where usesCoordinates(action) {
+        guard let id = action.str("capture_id") else { continue }
+        guard let rec = session.captures[client.activityID]?.first(where: { $0.id == id }) else {
+            throw ToolError("Unknown capture_id for this client and app. Read the window with a screenshot again.", stale: true)
+        }
+        let front = frontWindow(of: session)
+        guard rec.revision == session.stateRevision, rec.window == front, rec.scale == session.screenshotScale, front.flatMap(frame) == rec.bounds else {
+            throw ToolError("capture_id is stale: the window or its latest read changed since that screenshot. Take a new one.", stale: true)
+        }
+        let pairs = action.str("type") == "drag" ? [("x", "y"), ("to_x", "to_y")] : [("x", "y")]
+        try axCheck(pairs.allSatisfy { k in
+            guard let x = action.dbl(k.0), let y = action.dbl(k.1) else { return false }
+            return x >= 0 && y >= 0 && x < rec.bounds.width * rec.scale && y < rec.bounds.height * rec.scale
+        }, "A coordinate is outside the picture of capture_id \(id).")
+    }
+}
+
 func desktopForgetAttempts(_ client: AgentSession) {
+    sessions.values.forEach { $0.captures[client.activityID] = nil }
     desktopAttempts = desktopAttempts.filter { $0.value.owner != client.activityID }
     desktopSnapshots = desktopSnapshots.filter { $0.value.owner != client.activityID }
 }
@@ -263,11 +285,16 @@ func desktopTool(_ name: String, _ args: [String: Any], screenshot: Bool, guides
     let target = try session(for: app)
     if name == "get_app_state" {
         if let chain { try axCheck(chain != "begin", "Observation needs an existing chain ID."); try guardDesktopAct(chain, session: target, owner: client) }
-        let content = try state(of: target, screenshot: screenshot, guides: guides, delta: false, commit: true); desktopRecordSnapshot(client, target, observed: true)
-        return ["content": content]
+        // A filtered read never moves this client's delta baseline and never counts as a foreground-retry readback.
+        let query = args.str("query")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let content = try state(of: target, screenshot: screenshot, guides: guides, delta: false, commit: query.isEmpty, query: query)
+        let captureID = target.issuedCaptureID
+        desktopRecordSnapshot(client, target, observed: query.isEmpty)
+        return captureID.map { ["content": content, "structuredContent": ["capture_id": $0]] } ?? ["content": content]
     }
     let actions = try axNeed(args.dicts("actions").flatMap { $0.isEmpty ? nil : $0 }, "act requires a nonempty actions array. To release a chain, use end:true.")
     try guardDesktopAct(chain, session: target, owner: client)
+    try desktopCheckCaptures(client, target, actions)
     let mode = modes()["input"] ?? "auto", requested = args.bool("foreground") == true
     let beginning = chain == "begin", continuing = chain != nil && !beginning, popoverHeld = desktopHold?.popover != nil
     try axCheck(!(mode == "background" && (requested || chain != nil)), "The user selected background-only input. Foreground actions are disabled.")

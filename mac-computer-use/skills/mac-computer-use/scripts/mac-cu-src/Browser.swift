@@ -2,7 +2,7 @@
 // extension (user's Chrome via native messaging + CDP), and shared Unix socket helpers.
 import AppKit
 
-let extensionSocket = supportFolder.appendingPathComponent("chrome.sock")
+private let extensionSockets = supportFolder.appendingPathComponent("chrome-sockets")
 let extensionFolder = supportFolder.appendingPathComponent("chrome-extension")
 
 class BrowserEngine {
@@ -76,18 +76,42 @@ class CDPEngine: BrowserEngine {
         })
     }
     override func click(_ index: Int) throws -> String {
-        let target = try evaluate(elementScript(index, """
-            if (document.visibilityState === 'hidden') { el.focus(); el.click(); return 'hidden'; }
-            const r = el.getBoundingClientRect(), x = r.left + r.width / 2, y = r.top + r.height / 2, hit = document.elementFromPoint(x, y);
-            const cov = hit && hit !== el && !el.contains(hit) && !hit.contains(el);
-            return {x, y, covered: cov ? hit.tagName.toLowerCase() + ' "' + (hit.getAttribute('aria-label') || hit.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 40) + '"' : null};
-            """))
-        guard let pt = target as? [String: Any], let x = pt.dbl("x"), let y = pt.dbl("y") else {
-            return target as? String == "hidden" ? "clicked by script: the tab is not shown, so it takes no mouse events" : json(target)
+        func hitTest(afterMove: Bool = false) throws -> [String: Any] {
+            let result = try evaluate(elementScript(index, """
+                function center() {
+                  if (!el.isConnected || el.ownerDocument !== document) return 'Element \(index) is detached.';
+                  const r = el.getBoundingClientRect(), x = r.left + r.width / 2, y = r.top + r.height / 2;
+                  if (!r.width || !r.height || !el.checkVisibility({checkOpacity:true, checkVisibilityCSS:true}))
+                    return 'Element \(index) is hidden or has no size.';
+                  const hit = document.elementFromPoint(x, y);
+                  if (!hit) return 'No hit at the center of element \(index).';
+                  if (hit !== el && !el.contains(hit))
+                    return 'Element \(index) is covered by ' + hit.tagName.toLowerCase() + (hit.id ? '#' + hit.id : '') +
+                      ' "' + (hit.getAttribute('aria-label') || hit.textContent || '').trim().slice(0, 40) + '".';
+                  return {x, y, documentID:state?.id};
+                }
+                const point = center();
+                if (typeof point === 'string' || document.visibilityState !== 'hidden') return point;
+                if (\(afterMove)) return 'The tab was hidden after hover.';
+                el.focus();
+                const focused = center();
+                if (typeof focused === 'string') return focused;
+                el.click(); return {scriptClick:true};
+                """, scroll: !afterMove))
+            guard let point = result as? [String: Any] else { throw ToolError(result as? String ?? "Could not hit-test element \(index).") }
+            return point
         }
+        let point = try hitTest()
+        if point.bool("scriptClick") == true { return "clicked by script: the tab is not shown, so it takes no mouse events" }
+        guard let x = point.dbl("x"), let y = point.dbl("y"), x.isFinite, y.isFinite, let document = point.str("documentID")
+        else { throw ToolError("Could not identify the click target. Read the page again.") }
         _ = try cdp("Input.dispatchMouseEvent", ["type": "mouseMoved", "x": x, "y": y])
+        let afterHover = try hitTest(afterMove: true)
+        guard afterHover.dbl("x") == x, afterHover.dbl("y") == y, afterHover.str("documentID") == document else {
+            throw ToolError("Could not confirm the click target after hover.")
+        }
         for t in ["mousePressed", "mouseReleased"] { _ = try cdp("Input.dispatchMouseEvent", ["type": t, "x": x, "y": y, "button": "left", "clickCount": 1]) }
-        return "clicked at (\(Int(x)), \(Int(y)))\(pt.str("covered").map { "; the point shows \($0) in front of the element" } ?? "")"
+        return String(format: "clicked at (%.0f, %.0f)", x.rounded(.towardZero), y.rounded(.towardZero))
     }
     override func fill(_ index: Int, _ text: String) throws -> String {
         let s = try evaluate(elementScript(index, "if (el.tagName === 'SELECT' || \(text.isEmpty)) return 'script'; el.focus(); if (el.isContentEditable) getSelection().selectAllChildren(el); else if (el.select) el.select(); return 'focused';"))
@@ -142,11 +166,18 @@ private func pageScript(textLimit: Int, mark: Bool = true) -> String {
         window.__mcuNextId = 0;
       }
       let next = window.__mcuNextId ?? 0;
-      const marked = new Map();
+      const marked = new Map(), onScreen = [], offScreen = [];
+      let total = 0;
       for (const el of document.querySelectorAll(sel)) {
         const r = el.getBoundingClientRect(), st = getComputedStyle(el);
         if (!r.width || !r.height || st.visibility === 'hidden' || st.display === 'none') continue;
-        if (out.length >= 500) break;
+        const visible = r.bottom > 0 && r.top < innerHeight && r.right > 0 && r.left < innerWidth;
+        const group = visible ? onScreen : offScreen;
+        if (group.length < 500) group.push({el, visible, order: total});
+        total++;
+      }
+      const selected = onScreen.concat(offScreen.slice(0, 500 - onScreen.length));
+      for (const {el, visible} of selected.sort((a, b) => a.order - b.order)) {
         const n = state?.ids.get(el) ?? next++;
         if (mark) {
           state.ids.set(el, n); marked.set(n, el);
@@ -159,7 +190,7 @@ private func pageScript(textLimit: Int, mark: Bool = true) -> String {
         if (el.getAttribute('role')) line += ' role=' + el.getAttribute('role'); if (label) line += ' "' + label + '"';
         if (field && value) line += el.type === 'password' ? ' value=(hidden)' : ' value="' + clean(value) + '"';
         if (el.placeholder) line += ' placeholder="' + clean(el.placeholder) + '"'; if (el.href) line += ' href=' + String(el.href).slice(0, 120);
-        if (el.checked) line += ' checked'; if (el.disabled) line += ' disabled'; if (r.bottom < 0 || r.top > innerHeight) line += ' offscreen';
+        if (el.checked) line += ' checked'; if (el.disabled) line += ' disabled'; if (!visible) line += ' offscreen';
         out.push(line); }
       if (mark) {
         for (const [id, el] of state.marked) if (!marked.has(id)) el.removeAttribute('data-mcu');
@@ -172,13 +203,13 @@ private func pageScript(textLimit: Int, mark: Bool = true) -> String {
         const c = text.charCodeAt(i); hash = Math.imul(hash ^ c, 0x01000193); secondHash = Math.imul(secondHash, 33) ^ c;
       }
       return {documentID: state?.id, title: document.title, url: location.href, ready: document.readyState,
-              elements: out, text: text.slice(0, \(textLimit)), textLength: text.length, textHash: hash + ':' + secondHash};
+              elements: out, total, truncated: total > out.length, text: text.slice(0, \(textLimit)), textLength: text.length, textHash: hash + ':' + secondHash};
     })()
     """
 }
 func jsString(_ text: String) -> String { String(String(decoding: encodeJSON([text])!, as: UTF8.self).dropFirst().dropLast()) }
-private func elementScript(_ index: Int, _ body: String) -> String {
-    "(() => { const state = window.__mcuPage, el = state ? state.marked.get(\(index)) : document.querySelector('[data-mcu=\"\(index)\"]'); if (!el?.isConnected || el.ownerDocument !== document) return 'No element \(index). Read the page again with the page action.'; el.scrollIntoView({block: 'center', behavior: 'instant'}); \(body) })()"
+private func elementScript(_ index: Int, _ body: String, scroll: Bool = true) -> String {
+    "(() => { const state = window.__mcuPage, el = state ? state.marked.get(\(index)) : document.querySelector('[data-mcu=\"\(index)\"]'); if (!el?.isConnected || el.ownerDocument !== document) return 'No element \(index). Read the page again with the page action.'; \(scroll ? "el.scrollIntoView({block: 'center', behavior: 'instant'});" : "") \(body) })()"
 }
 private func fillScript(_ index: Int, _ text: String) -> String {
     elementScript(index, "el.focus(); const v = \(jsString(text)); if (el.isContentEditable) el.textContent = v; else { const d = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value'); if (d && d.set) d.set.call(el, v); else el.value = v; } el.dispatchEvent(new Event('input', {bubbles: true})); el.dispatchEvent(new Event('change', {bubbles: true})); return 'filled';")
@@ -194,6 +225,7 @@ private func waitForPage(_ engine: BrowserEngine, selector: String?, seconds: Do
     let end = Date().addingTimeInterval(min(max(seconds, 0.5), 30)); usleep(300_000)
     while Date() < end {
         do { if try engine.evaluate(check) as? Bool == true { return "ready" } }
+        catch let e as ToolError where e.message == missingTab { throw e }
         catch let e as ToolError where e.message.contains("does not allow JavaScript") {
             return "done; mac-cu cannot check the page because \(engine.appName) does not allow JavaScript from Apple Events"
         } catch {}
@@ -296,78 +328,136 @@ private final class AppleEventsBrowser: BrowserEngine {
 
 // MARK: - devtools engine (separate Chrome via CDP)
 
-private func timed<T>(_ seconds: Double, _ start: (@escaping (T?) -> Void) -> Void) -> T? {
-    let sem = DispatchSemaphore(value: 0); var out: T?
-    start { out = $0; sem.signal() }
-    return sem.wait(timeout: .now() + seconds) == .success ? out : nil
+func ownedDebuggerURL(_ address: String, port: Int) throws -> URL {
+    guard (1...65535).contains(port), let parts = URLComponents(string: address),
+          parts.scheme == "ws", ["127.0.0.1", "localhost", "[::1]"].contains(parts.percentEncodedHost?.lowercased()),
+          parts.port == port, parts.user == nil, parts.password == nil, parts.fragment == nil, let url = parts.url
+    else { throw ToolError("Refused a debugger WebSocket outside the owned loopback endpoint.") }
+    return url
+}
+
+private let missingTab = "The selected Chrome tab is unavailable. Use tabs, open, or select_tab."
+func selectedDevToolsPage(_ targetID: String?, in pages: [[String: Any]]) throws -> [String: Any] {
+    guard let targetID, let page = pages.first(where: { $0.str("targetId") == targetID }) else { throw ToolError(missingTab) }
+    return page
+}
+
+private final class LocalDebuggerSession: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
 }
 
 private final class DevTools: CDPEngine {
     static var shared: DevTools?
-    static let port = 9222
-    override var pid: pid_t? { launched?.isTerminated == false ? launched?.processIdentifier : nil }
-    private var launched: NSRunningApplication?, targetID: String?, socket: URLSessionWebSocketTask?
+    private let process = Process(), profile = supportFolder.appendingPathComponent("browser-profile")
+    private var started: [UInt64]?, endpoint: URL?, targetID: String?, sessionID: String?, socket: URLSessionWebSocketTask?
+    private let transport: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.connectionProxyDictionary = [:]
+        return URLSession(configuration: config, delegate: LocalDebuggerSession(), delegateQueue: nil)
+    }()
     private let lock = NSLock()
     private var nextID = 0, waiters: [Int: DispatchSemaphore] = [:], replies: [Int: [String: Any]] = [:]
     private var requestOrder: [String] = [], requests: [String: [String: Any]] = [:], consoleLines: [String] = []
     init() { super.init(appName: "Google Chrome") }
+    deinit { transport.invalidateAndCancel() }
 
-    static func connect() throws -> DevTools {
+    private func startIdentity() -> [UInt64]? {
+        guard process.isRunning else { return nil }
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(process.processIdentifier, PROC_PIDTBSDINFO, 0, &info, size) == size, info.pbi_start_tvsec > 0 else { return nil }
+        return [info.pbi_start_tvsec, info.pbi_start_tvusec]
+    }
+    override var pid: pid_t? {
+        guard let started, startIdentity() == started else { return nil }
+        return process.processIdentifier
+    }
+    static func connect(action: String) throws -> DevTools {
         try approve("Google Chrome (devtools)", bundleID: "mac-cu.devtools")
-        let dt = shared ?? DevTools()
-        if (try? dt.http("/json/version")) == nil { try dt.launch() }
-        if dt.socket?.state != .running {
-            let list = try dt.pages()
-            guard let page = list.first(where: { $0.str("id") == dt.targetID }) ?? list.first else { throw ToolError("The devtools Chrome has no tab.") }
-            try dt.attach(page)
+        let management = ["tabs", "open", "select_tab", "close_tab", "quit"].contains(action)
+        let dt: DevTools
+        if let existing = shared, existing.process.isRunning {
+            dt = existing
+        } else {
+            if action == "quit" { throw ToolError("There is no running devtools Chrome owned by mac-cu.") }
+            if shared != nil && !management { throw ToolError(missingTab) }
+            dt = DevTools()
+            try dt.launch(selectInitialTab: shared == nil)
+            shared = dt
         }
-        shared = dt; return dt
+        if !management {
+            _ = try selectedDevToolsPage(dt.targetID, in: dt.pages())
+            guard dt.lock.withLock({ dt.sessionID != nil }) else { throw ToolError(missingTab) }
+        }
+        return dt
     }
-    private func launch() throws {
-        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.google.Chrome") else { throw ToolError("Google Chrome is not installed.") }
-        let cfg = NSWorkspace.OpenConfiguration(); cfg.activates = false; cfg.createsNewApplicationInstance = true
-        cfg.arguments = ["--remote-debugging-port=\(DevTools.port)", "--user-data-dir=\(supportFolder.appendingPathComponent("browser-profile").path)",
-                         "--no-first-run", "--no-default-browser-check", "about:blank"]
+    private func launch(selectInitialTab: Bool) throws {
+        guard let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.google.Chrome"),
+              let exe = Bundle(url: app)?.executableURL else { throw ToolError("Google Chrome is not installed.") }
         let front = frontmostPID()
-        launched = timed(15) { done in NSWorkspace.shared.openApplication(at: url, configuration: cfg) { app, _ in done(app) } }
-        for _ in 0..<60 {
-            if (try? http("/json/version")) != nil {
-                usleep(500_000)
-                if let front, front != launched?.processIdentifier, frontmostPID() == launched?.processIdentifier {
-                    NSRunningApplication(processIdentifier: front)?.activate()
+        process.executableURL = exe
+        process.arguments = ["--remote-debugging-port=0", "--remote-debugging-address=127.0.0.1",
+                             "--user-data-dir=\(profile.path)", "--no-first-run", "--no-default-browser-check", "about:blank"]
+        process.standardInput = FileHandle.nullDevice; process.standardOutput = FileHandle.nullDevice; process.standardError = FileHandle.nullDevice
+        try process.run()
+        started = startIdentity()
+        do {
+            let file = profile.appendingPathComponent("DevToolsActivePort")
+            for _ in 0..<60 {
+                guard let pid else { throw ToolError("The launched Chrome exited or changed identity. Its devtools profile may already be in use.") }
+                let lines = (try? String(contentsOf: file, encoding: .utf8))?.split(separator: "\n") ?? []
+                if lines.count == 2, let port = Int(lines[0]), (1...65535).contains(port),
+                   lines[1].hasPrefix("/devtools/browser/"), UUID(uuidString: String(lines[1].dropFirst("/devtools/browser/".count))) != nil {
+                    // A previous Chrome can leave DevToolsActivePort behind. Verify the listener against this child.
+                    let listener = shell("/usr/sbin/lsof", ["-nP", "-a", "-p", "\(pid)", "-iTCP@127.0.0.1:\(port)", "-sTCP:LISTEN", "-Fn"], timeout: 2)
+                    if listener.status == 0, listener.output.split(separator: "\n").contains("n127.0.0.1:\(port)"), self.pid == pid {
+                        let url = try ownedDebuggerURL("ws://127.0.0.1:\(port)\(lines[1])", port: port)
+                        endpoint = url
+                        let task = transport.webSocketTask(with: url); task.maximumMessageSize = 64 * 1024 * 1024
+                        socket = task; task.resume(); receive(task)
+                        if selectInitialTab, let page = try pages().first, let id = page.str("targetId") { try attach(id) }
+                        if let front, front != pid, frontmostPID() == pid { NSRunningApplication(processIdentifier: front)?.activate() }
+                        return
+                    }
                 }
-                return
+                usleep(250_000)
             }
-            usleep(250_000)
+            throw ToolError("The launched Chrome did not publish an owned devtools listener in \(profile.path).")
+        } catch {
+            if pid != nil { process.terminate() }
+            if process.isRunning { DevTools.shared = self }
+            throw error
         }
-        throw ToolError("The devtools Chrome did not start (port \(DevTools.port)).")
     }
-    private func http(_ path: String, method: String = "GET") throws -> Any {
-        var req = URLRequest(url: URL(string: "http://127.0.0.1:\(DevTools.port)\(path)")!, timeoutInterval: 5); req.httpMethod = method
-        guard let data: Data = timed(6, { done in
-            URLSession.shared.dataTask(with: req) { d, r, _ in done((r as? HTTPURLResponse)?.statusCode == 200 ? d : nil) }.resume()
-        }) else { throw ToolError("No answer from the devtools Chrome at \(path).") }
-        return parseJSON(data) ?? String(data: data, encoding: .utf8) ?? ""
+    private func pages() throws -> [[String: Any]] {
+        (try send("Target.getTargets").dicts("targetInfos") ?? []).filter { $0.str("type") == "page" }
     }
-    private func pages() throws -> [[String: Any]] { (try http("/json/list") as? [[String: Any]] ?? []).filter { $0.str("type") == "page" } }
-    private func attach(_ page: [String: Any]) throws {
-        guard let id = page.str("id"), let addr = page.str("webSocketDebuggerUrl"), let url = URL(string: addr) else { throw ToolError("The tab has no debugger address.") }
-        socket?.cancel(with: .goingAway, reason: nil); targetID = id
-        let task = URLSession.shared.webSocketTask(with: url); task.maximumMessageSize = 64 * 1024 * 1024
-        socket = task; task.resume(); receive(task)
-        _ = try send("Network.enable"); _ = try send("Runtime.enable")
+    private func attach(_ id: String) throws {
+        if let previous = lock.withLock({ sessionID }) { _ = try? send("Target.detachFromTarget", ["sessionId": previous]) }
+        targetID = id
+        lock.withLock { sessionID = nil; requestOrder.removeAll(); requests.removeAll(); consoleLines.removeAll() }
+        guard let session = try send("Target.attachToTarget", ["targetId": id, "flatten": true]).str("sessionId") else { throw ToolError(missingTab) }
+        lock.withLock { sessionID = session }
+        _ = try cdp("Network.enable", [:]); _ = try cdp("Runtime.enable", [:])
     }
     private func receive(_ task: URLSessionWebSocketTask) {
         task.receive { [weak self] res in
-            guard let self, case .success(let msg) = res else { return }
+            guard let self else { return }
+            guard case .success(let msg) = res else {
+                self.lock.withLock { self.sessionID = nil; self.waiters.values.forEach { $0.signal() } }
+                return
+            }
             if case .string(let text) = msg, let obj = parseJSONDict(Data(text.utf8)) { self.handle(obj) }
             self.receive(task)
         }
     }
-    private func send(_ method: String, _ params: [String: Any] = [:], timeout: Double = 20) throws -> [String: Any] {
-        guard let socket else { throw ToolError("Not connected to the devtools Chrome.") }
+    private func send(_ method: String, _ params: [String: Any] = [:], session: String? = nil, timeout: Double = 20) throws -> [String: Any] {
+        guard pid != nil, let endpoint, let socket, socket.originalRequest?.url == endpoint else { throw ToolError("Not connected to the devtools Chrome.") }
         let waiter = DispatchSemaphore(value: 0), id = lock.withLock { nextID += 1; waiters[nextID] = waiter; return nextID }
-        let data = try JSONSerialization.data(withJSONObject: ["id": id, "method": method, "params": params])
+        var command: [String: Any] = ["id": id, "method": method, "params": params]
+        command["sessionId"] = session
+        let data = try JSONSerialization.data(withJSONObject: command)
         socket.send(.string(String(decoding: data, as: UTF8.self))) { _ in }
         let ok = waiter.wait(timeout: .now() + timeout) == .success
         let reply = lock.withLock { waiters[id] = nil; return replies.removeValue(forKey: id) }
@@ -377,8 +467,10 @@ private final class DevTools: CDPEngine {
     }
     private func handle(_ msg: [String: Any]) {
         lock.withLock {
-            if let id = msg.int("id") { replies[id] = msg; waiters[id]?.signal(); return }
+            if let id = msg.int("id") { if let waiter = waiters[id] { replies[id] = msg; waiter.signal() }; return }
             let p = msg.dict("params") ?? [:]
+            if msg.str("method") == "Target.detachedFromTarget", p.str("sessionId") == sessionID { sessionID = nil; return }
+            guard let sessionID, msg.str("sessionId") == sessionID else { return }
             switch msg.str("method") {
             case "Network.requestWillBeSent":
                 guard let id = p.str("requestId"), let req = p.dict("request") else { return }
@@ -398,38 +490,84 @@ private final class DevTools: CDPEngine {
             if consoleLines.count > 300 { consoleLines.removeFirst(consoleLines.count - 300) }
         }
     }
-    override func cdp(_ method: String, _ params: [String: Any]) throws -> [String: Any] { try send(method, params) }
-    override func records() -> (requests: [[String: Any]], console: [String]) { lock.withLock { (requestOrder.compactMap { requests[$0] }, consoleLines) } }
-    override func tabs() throws -> String { tabList(try pages(), current: { $0.str("id") == targetID }, empty: nil) }
+    override func cdp(_ method: String, _ params: [String: Any]) throws -> [String: Any] {
+        guard let session = lock.withLock({ sessionID }) else { throw ToolError(missingTab) }
+        do { return try send(method, params, session: session) }
+        catch let error as ToolError {
+            if lock.withLock({ sessionID != session }) || error.message.contains("Session with given id not found") { throw ToolError(missingTab) }
+            throw error
+        }
+    }
+    override func records() throws -> (requests: [[String: Any]], console: [String]) {
+        try lock.withLock {
+            guard sessionID != nil else { throw ToolError(missingTab) }
+            return (requestOrder.compactMap { requests[$0] }, consoleLines)
+        }
+    }
+    override func tabs() throws -> String {
+        let rows = try pages().map { page -> [String: Any] in var row = page; row["id"] = page["targetId"]; return row }
+        return tabList(rows, current: { $0.str("id") == targetID }, empty: nil)
+    }
     override func nav(_ action: String, _ arg: String) throws {
         switch action {
         case "open":
-            let enc = arg.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? arg
-            guard let page = try http("/json/new?\(enc)", method: "PUT") as? [String: Any] else { throw ToolError("The devtools Chrome did not open a tab.") }
-            try attach(page)
-        case "navigate": if let err = try send("Page.navigate", ["url": arg]).str("errorText") { throw ToolError("Could not open \(arg): \(err)") }
-        case "select_tab":
-            guard let page = try pages().first(where: { $0.str("id") == arg }) else { throw ToolError("No tab \(arg). Use the tabs action for the ids.") }
-            _ = try http("/json/activate/\(arg)"); try attach(page)
-        case "close_tab":
-            _ = try http("/json/close/\(arg)")
-            if arg == targetID { socket = nil; if let page = try pages().first { try attach(page) } }
-        default: _ = action == "reload" ? try send("Page.reload") : try evaluate("history.\(action)()")
+            guard let id = try send("Target.createTarget", ["url": arg]).str("targetId") else { throw ToolError("The devtools Chrome did not open a tab.") }
+            try attach(id)
+        case "navigate": if let err = try cdp("Page.navigate", ["url": arg]).str("errorText") { throw ToolError("Could not open \(arg): \(err)") }
+        case "select_tab", "close_tab":
+            _ = try selectedDevToolsPage(arg, in: pages())
+            if action == "select_tab" { _ = try send("Target.activateTarget", ["targetId": arg]); try attach(arg) }
+            else {
+                _ = try send("Target.closeTarget", ["targetId": arg])
+                if arg == targetID { targetID = nil; lock.withLock { sessionID = nil } }
+            }
+        default: _ = action == "reload" ? try cdp("Page.reload", [:]) : try evaluate("history.\(action)()")
         }
     }
-    override func quit() throws { _ = try? send("Browser.close", timeout: 3); socket?.cancel(with: .goingAway, reason: nil); DevTools.shared = nil }
+    override func quit() throws {
+        guard pid != nil else { throw ToolError("Could not verify the owned devtools Chrome PID.") }
+        _ = try? send("Browser.close", timeout: 2)
+        for _ in 0..<20 where process.isRunning { usleep(50_000) }
+        if process.isRunning {
+            guard pid != nil else { throw ToolError("The devtools Chrome PID changed before termination.") }
+            process.terminate()
+            for _ in 0..<40 where process.isRunning { usleep(50_000) }
+        }
+        guard !process.isRunning else { throw ToolError("The owned devtools Chrome is still running after the quit request.") }
+        socket?.cancel(with: .goingAway, reason: nil); DevTools.shared = nil
+    }
 }
 
 // MARK: - Chrome extension native messaging host & engine
 
+func validateChromeSocketPath(_ url: URL) throws {
+    guard url.path.utf8.count < 100 else { throw ToolError("Chrome extension socket path must be under 100 bytes: \(url.path)") }
+}
+
+// Exclude stale-socket pruning during the short interval between bind and listen.
+private func withChromeSocketDirectory<T>(_ operation: () throws -> T) throws -> T {
+    let directory = open(extensionSockets.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+    guard directory >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    defer { close(directory) }
+    guard flock(directory, LOCK_EX) == 0 else { throw ToolError("Could not lock the Chrome extension socket directory.") }
+    return try operation()
+}
+
 func runNativeHost() -> Never {
     signal(SIGPIPE, SIG_IGN)
-    try? FileManager.default.createDirectory(at: extensionSocket.deletingLastPathComponent(), withIntermediateDirectories: true)
-    // shortcut: a host of a second Chrome profile with the extension takes the socket over; use one profile.
-    unlink(extensionSocket.path)
+    let endpoint = extensionSockets.appendingPathComponent("\(UUID().uuidString.prefix(18)).sock")
     let server = socket(AF_UNIX, SOCK_STREAM, 0)
-    guard withAddress(extensionSocket, { bind(server, $0, $1) }) == 0, listen(server, 16) == 0 else { exit(1) }
-    chmod(extensionSocket.path, 0o600)
+    guard server >= 0 else { exit(1) }
+    do {
+        try validateChromeSocketPath(endpoint)
+        try FileManager.default.createDirectory(at: extensionSockets, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try withChromeSocketDirectory {
+            guard withAddress(endpoint, { bind(server, $0, $1) }) == 0 else { throw ToolError("Could not bind extension socket.") }
+            guard chmod(endpoint.path, 0o600) == 0, listen(server, 16) == 0 else {
+                unlink(endpoint.path); throw ToolError("Could not listen on extension socket.")
+            }
+        }
+    } catch { exit(1) }
     let host = executablePath(of: getpid()), lock = NSLock(); var waiting: [String: Int32] = [:]
     Thread.detachNewThread {
         while true {
@@ -459,20 +597,64 @@ func runNativeHost() -> Never {
         if let id = parseJSONDict(msg)?.str("id"), let c = lock.withLock({ waiting.removeValue(forKey: id) }) { _ = writeAll(c, msg + Data([0x0a])) }
         return true
     }) {}
-    unlink(extensionSocket.path); exit(0)
+    unlink(endpoint.path); exit(0)
 }
 
 private final class ChromeExtension: CDPEngine {
     private let chromePID: pid_t
     override var pid: pid_t? { chromePID }
-    init() throws {
+    private let endpoint: URL
+    init(profile: String?) throws {
         let chrome = try session(for: "Google Chrome")
-        chromePID = chrome.app.processIdentifier; super.init(appName: chrome.name)
-        for _ in 0..<20 { if let fd = connectSocket(extensionSocket) { close(fd); return }; usleep(250_000) }
+        chromePID = chrome.app.processIdentifier
+        endpoint = try Self.select(profile: profile)
+        super.init(appName: chrome.name)
+    }
+    private static func liveSockets() throws -> [URL] {
+        try withChromeSocketDirectory {
+            let paths = try FileManager.default.contentsOfDirectory(at: extensionSockets, includingPropertiesForKeys: nil)
+            return try paths.filter { path in
+                guard path.pathExtension == "sock" else { return false }
+                var info = stat()
+                guard lstat(path.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFSOCK else { return false }
+                try validateChromeSocketPath(path)
+                let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+                guard fd >= 0 else { throw ToolError("Could not probe Chrome extension sockets.") }
+                defer { close(fd) }
+                let failure = withAddress(path) { Darwin.connect(fd, $0, $1) == 0 ? 0 : errno }
+                switch failure {
+                case 0: return true
+                case ENOENT: return false
+                case ECONNREFUSED: unlink(path.path); return false
+                default: throw ToolError("Could not probe Chrome extension socket \(path.lastPathComponent) (errno \(failure)).")
+                }
+            }
+        }
+    }
+    private static func select(profile: String?) throws -> URL {
+        try validateChromeSocketPath(extensionSockets.appendingPathComponent("00000000-0000-0000.sock"))
+        for _ in 0..<20 {
+            let live: [URL]
+            do { live = try liveSockets() }
+            catch let error as POSIXError where error.code == .ENOENT { usleep(250_000); continue }
+            if live.count == 1, profile == nil { return live[0] }
+            if !live.isEmpty {
+                var profiles: [(String, URL)] = []
+                for path in live {
+                    guard let id = try exchange(path, "profile", [:], timeout: 5) as? String else { throw ToolError("The Chrome extension did not identify its profile.") }
+                    profiles.append((id, path))
+                }
+                let matches = profiles.filter { $0.0 == profile }
+                if matches.count == 1 { return matches[0].1 }
+                throw ToolError("Specify a connected Chrome extension profile with profile. Live profile IDs: " + profiles.map(\.0).sorted().joined(separator: ", "))
+            }
+            usleep(250_000)
+        }
         throw ToolError("The mac-cu Chrome extension does not answer. Is it installed? The user installs it once: chrome://extensions > Developer mode on > Load unpacked > the folder \(extensionFolder.path) (setup.py copies it there and registers its native messaging host; run setup.py first if the folder is missing). Ask the user before you change browser settings. If it is installed, it must be on, and Chrome must use the profile where it is installed. Or use \"engine\": \"apple_events\" or \"devtools\".")
     }
-    private func call(_ method: String, _ params: [String: Any] = [:], timeout: Int = 30) throws -> Any? {
-        guard let fd = connectSocket(extensionSocket) else { throw ToolError("The mac-cu Chrome extension is not connected any more. Is Chrome open?") }
+    private static func exchange(_ path: URL, _ method: String, _ params: [String: Any], timeout: Int) throws -> Any? {
+        try validateChromeSocketPath(path)
+        guard let fd = connectSocket(path) else { throw ToolError("The selected Chrome extension host disconnected. Check that its profile is open.") }
         defer { close(fd) }
         var tv = timeval(tv_sec: timeout, tv_usec: 0); setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         let id = UUID().uuidString
@@ -482,6 +664,9 @@ private final class ChromeExtension: CDPEngine {
         guard let reply else { throw ToolError("\(method): no answer from the mac-cu Chrome extension in \(timeout) seconds.") }
         if let err = reply.str("error") { throw ToolError("\(method): \(err)") }
         return reply["result"]
+    }
+    private func call(_ method: String, _ params: [String: Any] = [:], timeout: Int = 30) throws -> Any? {
+        try Self.exchange(endpoint, method, params, timeout: timeout)
     }
     override func cdp(_ method: String, _ params: [String: Any]) throws -> [String: Any] { try call("cdp", ["method": method, "params": params]) as? [String: Any] ?? [:] }
     override func records() throws -> (requests: [[String: Any]], console: [String]) {
@@ -496,16 +681,17 @@ private final class ChromeExtension: CDPEngine {
 
 // MARK: - Tool, decide, and verify
 
-func browserEngine(_ name: String?, browser: String?) throws -> BrowserEngine {
+func browserEngine(_ name: String?, browser: String?, profile: String? = nil, action: String = "page") throws -> BrowserEngine {
     switch name ?? "apple_events" {
     case "apple_events": return try AppleEventsBrowser(name: browser ?? "Google Chrome")
-    case "devtools": return try DevTools.connect()
-    case "extension": return try ChromeExtension()
+    case "devtools": return try DevTools.connect(action: action)
+    case "extension": return try ChromeExtension(profile: profile)
     default: throw ToolError("engine is \"apple_events\", \"extension\" or \"devtools\".")
     }
 }
 private struct BrowserPage {
     let documentID: String?, url: String, header: String, elements: [String]
+    let truncated: Bool
     let textHash: String?, textLength: Int, textSection: String, fullPage: String
 
     init(_ page: [String: Any]) {
@@ -517,11 +703,13 @@ private struct BrowserPage {
         textLength = page.int("textLength") ?? 0
         let shown = page.str("text") ?? ""
         textSection = "Text\(textLength > shown.count ? " (first \(shown.count) of \(textLength) characters; set text_limit for more)" : ""):\n\(shown)"
-        fullPage = "\(header)\n\(elements.count) elements. Use these numbers with click and fill; read the page again after it changes.\n\(elements.joined(separator: "\n"))\n\n\(textSection)"
+        truncated = page.bool("truncated") == true
+        let cut = truncated ? "\nThe page elements were cut at 500." : ""
+        fullPage = "\(header)\n\(elements.count) elements. Use these numbers with click and fill; read the page again after it changes.\n\(elements.joined(separator: "\n"))\(cut)\n\n\(textSection)"
     }
 
     func compact(since previous: BrowserPage) -> String {
-        guard url == previous.url else { return fullPage }
+        guard url == previous.url, truncated == previous.truncated else { return fullPage }
         let old = previous.elements.map { ($0.prefix { $0 != " " }, $0) }
         let new = elements.map { ($0.prefix { $0 != " " }, $0) }
         let oldByID = Dictionary(old, uniquingKeysWith: { first, _ in first })
@@ -568,7 +756,7 @@ func readPage(_ engine: BrowserEngine, textLimit: Int = 4000, mark: Bool = true)
 func browserTool(_ args: [String: Any]) throws -> [String: Any] {
     guard let requestedAction = args.str("action") else { throw ToolError("browser needs \"action\".") }
     let action = requestedAction == "select" ? "select_tab" : requestedAction
-    let engine = try browserEngine(args.str("engine"), browser: args.str("browser"))
+    let engine = try browserEngine(args.str("engine"), browser: args.str("browser"), profile: args.str("profile"), action: action)
     let verify = Set(["open", "navigate", "select_tab", "back", "forward", "reload", "click", "fill", "key"]).contains(action) ? args.dict("verify") : nil
     let before = verify == nil ? nil : try? readPage(engine, mark: false).text
     func req(_ k: String) throws -> String {

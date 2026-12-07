@@ -36,6 +36,54 @@ func checkProtectedTarget(name: String, bundleID: String?) throws {
     }
 }
 
+// MARK: - Embedded credential sheets
+
+/// Secure text input by role or subrole (AXSecureTextField, or a subrole naming Secure).
+func isSecureTextRole(role: String?, subrole: String?) -> Bool {
+    role?.caseInsensitiveCompare("AXSecureTextField") == .orderedSame
+        || subrole?.range(of: "Secure", options: .caseInsensitive) != nil
+}
+
+/// Read-only accessors for one accessibility node; tests supply fakes, production reads AX.
+struct CredentialProbe<Node> {
+    let role: (Node) -> String?, subrole: (Node) -> String?, identifier: (Node) -> String?
+    let children: (Node) -> [Node], parent: (Node) -> Node?
+}
+
+let credentialSheetRefusal = "mac-cu cannot operate an embedded credential or authentication sheet. Ask the user to complete it."
+private let credentialHostMarkers = ["authentication", "credential", "passkey", "password", "keychain", "securityagent", "signin", "sign-in"]
+
+/// A sheet or dialog window: the only hosts the credential detector inspects (ordinary windows keep the secure-field guard).
+func isCredentialHost(role: String?, subrole: String?) -> Bool {
+    role == "AXSheet" || (role == "AXWindow" && ["AXDialog", "AXSystemDialog", "AXSystemFloatingWindow"].contains(subrole ?? ""))
+}
+
+/// A sheet/dialog whose identifier names authentication, or that holds a secure text field within `limit` nodes.
+/// Ordinary Save/Open/Alert sheets carry neither, so they stay operable.
+func isCredentialSheet<N>(_ host: N, _ p: CredentialProbe<N>, limit: Int = 300) -> Bool {
+    guard isCredentialHost(role: p.role(host), subrole: p.subrole(host)) else { return false }
+    if let id = p.identifier(host)?.lowercased(), credentialHostMarkers.contains(where: id.contains) { return true }
+    var queue = p.children(host), seen = 0
+    while seen < queue.count, seen < limit {
+        let node = queue[seen]; seen += 1
+        if isSecureTextRole(role: p.role(node), subrole: p.subrole(node)) { return true }
+        queue += p.children(node)
+    }
+    return false
+}
+
+/// The nearest enclosing credential sheet of `node` (the node itself included), within `depth` ancestors.
+/// Non-credential sheets on the way are passed, so an ordinary sheet nested in a credential dialog stays blocked.
+func credentialSheet<N>(containing node: N?, _ p: CredentialProbe<N>, depth: Int = 60) -> N? {
+    var cur = node
+    for _ in 0..<depth {
+        guard let c = cur else { return nil }
+        if isCredentialSheet(c, p) { return c }
+        cur = p.parent(c)
+    }
+    return nil
+}
+
 struct RemoteAppLease: Equatable, Sendable {
     let leaseID: UUID
     let parametersDigest: String

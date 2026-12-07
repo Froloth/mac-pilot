@@ -16,7 +16,7 @@ Actions: `tabs`, `open` (`url`, new tab), `navigate` (`url`), `select_tab`/`clos
 - `page` elements: only visible interactive ones of the main page, not frames. For others use `js`, or `get_app_state`/`act` on the browser window.
 
 ## Input
-- `extension`/`devtools`: `click` sends real mouse events to the element center; `fill` selects the field text and types as real input (React etc. see it). A covering element is named in the `click` result.
+- `extension`/`devtools`: `click` sends real mouse events to the element center; `fill` selects the field text and types as real input (React etc. see it). A covering element is named in the `click` result, and `click` refuses covered elements before dispatch. `page` lists in-viewport elements first (up to 500); `devtools` uses an isolated, owned loopback port.
 - `apple_events`: both run as page script. A tab not shown takes no mouse events: `click` runs as script and says so. For keys, use `act` on the browser window.
 
 ## Engine choice and auth

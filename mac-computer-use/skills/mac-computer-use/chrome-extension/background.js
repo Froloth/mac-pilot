@@ -5,15 +5,27 @@ const CDP_METHODS = new Set(['Runtime.evaluate', 'Page.captureScreenshot', 'Netw
 let port = null, current = null, lastUsed = 0;
 const attached = new Set(), canceled = new Set(), logs = new Map();
 
+let profileID;
+function profile() {
+  return profileID ??= chrome.storage.local.get('profile').then(async ({profile}) => {
+    if (profile) return profile;
+    const id = crypto.randomUUID();
+    await chrome.storage.local.set({profile: id});
+    return id;
+  }).catch(error => { profileID = null; throw error; });
+}
+
 function connect() {
   if (port) return;
-  port = chrome.runtime.connectNative(HOST);
-  port.onMessage.addListener(async ({id, method, params}) => {
+  const host = port = chrome.runtime.connectNative(HOST);
+  host.onMessage.addListener(async ({id, method, params}) => {
     lastUsed = Date.now();
-    try { port?.postMessage({id, result: (await run(method, params || {})) ?? null}); }
-    catch (e) { port?.postMessage({id, error: String(e?.message ?? e)}); }
+    let reply;
+    try { reply = {id, result: (await run(method, params || {})) ?? null}; }
+    catch (e) { reply = {id, error: String(e?.message ?? e)}; }
+    if (port === host) host.postMessage(reply);
   });
-  port.onDisconnect.addListener(() => { void chrome.runtime.lastError; port = null; });
+  host.onDisconnect.addListener(() => { void chrome.runtime.lastError; if (port === host) port = null; });
 }
 chrome.alarms.create('mac-cu', {periodInMinutes: 1});
 chrome.alarms.onAlarm.addListener(() => {
@@ -26,7 +38,10 @@ chrome.alarms.onAlarm.addListener(() => {
 connect();
 
 async function currentTab() {
-  if (current != null) { try { return await chrome.tabs.get(current); } catch {} }
+  if (current != null) {
+    try { return await chrome.tabs.get(current); }
+    catch { throw new Error('The selected tab disappeared. Use tabs, open, or select_tab.'); }
+  }
   const [tab] = await chrome.tabs.query({active: true, lastFocusedWindow: true});
   if (!tab) throw new Error('Chrome has no open tab. Use the open action.');
   return (current = tab.id), tab;
@@ -63,6 +78,7 @@ chrome.debugger.onEvent.addListener(({tabId}, method, p) => {
 async function run(method, p) {
   if (NAV[method]) return chrome.tabs[NAV[method]]((await currentTab()).id);
   switch (method) {
+    case 'profile': return profile();
     case 'tabs': {
       const shown = (await currentTab().catch(() => null))?.id;
       return (await chrome.tabs.query({})).map(t => ({id: t.id, window: t.windowId, active: t.active, current: t.id === shown, title: t.title, url: t.url}));
@@ -72,8 +88,8 @@ async function run(method, p) {
       return (current = tab.id);
     }
     case 'navigate': return void await chrome.tabs.update((await currentTab()).id, {url: p.url});
-    case 'select': return void await chrome.tabs.update((current = Number(p.tab)), {active: true});
-    case 'close': { const id = Number(p.tab); await chrome.tabs.remove(id); if (current === id) current = null; return null; }
+    case 'select': current = (await chrome.tabs.update(Number(p.tab), {active: true})).id; return null;
+    case 'close': return void await chrome.tabs.remove(Number(p.tab));
     case 'cdp':
       if (!CDP_METHODS.has(p.method)) throw new Error('mac-cu does not run the protocol command ' + p.method + ' in the user\'s Chrome.');
       return chrome.debugger.sendCommand({tabId: await debuggedTab()}, p.method, p.params || {});
