@@ -86,19 +86,26 @@ Every transition increments a monotonically increasing `revision: Int` and recor
 
 ## 5. UI Design System and Native macOS HIG Contract
 
-> **Figma Design File**: Linked upon creation in Section 10.
+> **Figma Design File**: [mac-tutor Figma Design](https://www.figma.com/design/ldpJEydQ0KUFdS9Xl0cyuo) (`file_key: ldpJEydQ0KUFdS9Xl0cyuo`, detailed frame map in Section 10).
 
 ### 5.1 Design Tokens (macOS 26/27 Liquid Glass + AppKit Semantic Alignment)
+
+Figma visual contrast verification found that `#007AFF` (`4.0:1`) and `#248A3D` (`4.40:1`) fall below WCAG AA (`4.5:1`) when used as text on light surfaces. Tokens therefore split non-text rings (`accent.*`, >= `3:1`) from text ink (`ink.*`, >= `4.5:1` on tinted and opaque chips) and filled CTA buttons (`fill.*`, >= `4.5:1` with white text):
 
 | Token | Light Mode | Dark Mode | Usage |
 | --- | --- | --- | --- |
 | `surface.pane` | `NSVisualEffectView(.hudWindow)` + hairline `rgba(0,0,0,0.10)` | `NSVisualEffectView(.hudWindow)` + hairline `rgba(255,255,255,0.16)` | Floating Tutor Pane shell (`cornerRadius: 16pt`, width `340pt`) |
 | `surface.chip` | `rgba(0,0,0,0.055)` | `rgba(255,255,255,0.09)` | Target Control Chip & step pill (`cornerRadius: 8pt`) |
 | `scrim.spotlight` | `rgba(0,0,0,0.22)` | `rgba(0,0,0,0.34)` | Target-window backdrop outside spotlight cutout (`evenodd` path) |
-| `accent.focus` | `#007AFF` (systemBlue) | `#0A84FF` (systemBlue) | Active spotlight ring (`2.5pt`), keyline inner white `1.5pt` |
-| `accent.verified` | `#248A3D` (WCAG AA >= 4.5:1) | `#30D158` | Verified step badge, green spotlight ring, primary `다음` CTA highlight |
-| `accent.protected` | `#4B48C9` | `#7D7AFF` | Protected surface (`보호 화면 · 직접 조작`) shield pill & spotlight |
-| `accent.warning` | `#B25000` | `#FF9F0A` | Missing/occluded target recovery strip & amber edge indicator |
+| `accent.focus` | `#007AFF` (ring/glyph) | `#0A84FF` (ring/glyph) | Active spotlight ring (`2.5pt`), keyline inner white `1.5pt` |
+| `accent.verified` | `#248A3D` (ring/glyph) | `#30D158` (ring/glyph) | Verified spotlight ring and non-text check mark |
+| `accent.protected` | `#4B48C9` (ring/glyph) | `#7D7AFF` (ring/glyph) | Protected surface (`보호 화면 · 직접 조작`) shield border & spotlight |
+| `accent.warning` | `#B25000` (ring/glyph) | `#FF9F0A` (ring/glyph) | Missing/occluded target recovery border & amber edge indicator |
+| `ink.focus` | `#0058BC` (`5.35:1` tint / `6.72:1` white) | `#5AA9FF` (`4.69:1` tint / `6.79:1` `#1C1C1E`) | Active status & callout label text |
+| `ink.verified` | `#1A6E2E` (`5.08:1` tint / `6.32:1` white) | `#4FE07A` (`5.65:1` tint / `9.65:1` `#1C1C1E`) | Verified status & callout label text |
+| `ink.protected` | `#3F3CB8` (`6.37:1` tint / `7.82:1` white) | `#A09EFF` (`4.70:1` tint / `7.16:1` `#1C1C1E`) | Protected status & callout label text |
+| `ink.warning` | `#8F4000` (`5.70:1` tint / `7.04:1` white) | `#FFB340` (`5.42:1` tint / `9.76:1` `#1C1C1E`) | Warning status & edge indicator text |
+| `fill.verified` | `#1E7B34` (`5.33:1` with `#FFFFFF`) | `#1E7B34` (`5.33:1` with `#FFFFFF`) | Filled primary `다음`/`완료` CTA button once step is verified |
 | `type.title` | `15pt Semibold` (`labelColor`) | `15pt Semibold` (`labelColor`) | Current step imperative instruction |
 | `type.body` | `12.5pt Regular` (`secondaryLabelColor`) | `12.5pt Regular` (`secondaryLabelColor`) | Supporting 1–2 line detail |
 | `type.badge` | `11pt Semibold` (monospaced digits) | `11pt Semibold` (monospaced digits) | Step counter (`2 / 4`), callout pill, shortcut hint |
@@ -108,7 +115,7 @@ Every transition increments a monotonically increasing `revision: Int` and recor
 - Borderless, non-activating `NSPanel` (`ignoresMouseEvents = true`, `level = .floating`, `collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]`).
 - Positioned strictly over the target window's bounds (expanded by `16pt` margin for outer glow and callout badge) so unrelated monitors/apps are never dimmed.
 - **Cutout**: `CAShapeLayer` with `fillRule = .evenOdd` (outer rounded rect matching the target window minus an inner rounded rect inset by `-5pt` around the target element's AX frame, `cornerRadius: 10pt`).
-- **Focus Ring**: Double-stroke construction — inner high-contrast keyline (`1.5pt` white) + outer `2.5pt` semantic ring + soft shadow glow (`radius: 10pt`).
+- **Focus Ring**: Double-stroke construction with an inner high-contrast keyline (`1.5pt` white), an outer `2.5pt` semantic ring, and a soft shadow glow (`radius: 10pt`).
 - **Non-Color & Reduced Motion Accessibility**:
   - When `NSWorkspace.shared.accessibilityDisplayShouldReduceMotion` is `false`, the outer ring gently breathes (`opacity 0.65 -> 1.0`, `1.4s`) and runs a single `260ms` ease-out scale settle on step changes.
   - When Reduce Motion is `true`, pulsing is disabled and crisp L-shaped corner brackets (`8pt`) remain static around the cutout so focus stays unmistakable without animation.
@@ -117,8 +124,8 @@ Every transition increments a monotonically increasing `revision: Int` and recor
 
 ### 5.3 Floating Tutor Pane (`TutorPaneWindow`)
 
-- Borderless, non-activating `NSPanel` (`isMovableByWindowBackground = true`, `level = .floating`, `hidesOnDeactivate = false`, `becomesKeyOnlyIfNeeded = true`).
-- **Compact size**: `340pt` wide; expands dynamically between `208pt` and `340pt` tall (or collapses to a `340 × 44pt` pill showing app icon, step `2 / 4`, truncated title, and expand button).
+- Borderless, non-activating `NSPanel` (`isMovableByWindowBackground = true`, `level = .floating + 1`, `hidesOnDeactivate = false`, `becomesKeyOnlyIfNeeded = true`).
+- **Compact size**: `340pt` wide; default body spans `208pt` to `340pt` tall, expands up to `460pt` tall when the checklist accordion is open (with a scrollable `NSScrollView` capped at `136pt` for long 7–20 step checklists), and collapses to a `340 × 44pt` pill showing app icon, step `2 / 4`, truncated title, and expand chevron.
 - **Smart Placement (`TutorLayout.placePane`)**:
   1. Prefer docking `12pt` to the **right** of the target window (top-aligned).
   2. Fall back to **left** (`12pt`), then **bottom-right** (`12pt` below), then **top-right** corner of `screen.visibleFrame`.
@@ -126,9 +133,9 @@ Every transition increments a monotonically increasing `revision: Int` and recor
   4. Once the user drags the pane manually, preserve their chosen origin (clamped to `screen.visibleFrame`) until session end.
 - **Keyboard & Interaction Routes**:
   - Clicking **Target Control Chip** raises the target window to front and re-pulses the spotlight.
-  - Clicking **창 앞으로** in the warning strip activates the target app and raises the window.
-  - Explicit buttons (`FirstMouseButton` so one click works even when the Tutor Pane is non-key): `이전` (`⌘←`), `다시 확인` (`⌘R`), `건너뛰기`, `다음`/`완료` (`⌘→`), collapse (`▾`), close (`✕` / `Esc`).
-  - Every button has an explicit `accessibilityLabel` and visible text (no cryptic icon-only action buttons except standard collapse/close with tooltips and AX labels).
+  - Inside the **Status Strip**, `다시 확인` (`⌘R`) appears on active, verified, and protected states to trigger an immediate AX re-probe, while `창 앞으로` replaces it in warning states to raise the target window and re-probe.
+  - The **Footer** keeps only step navigation (`이전` `⌘←`, `건너뛰기`, and right-aligned primary `다음`/`완료` `⌘→`) so controls fit inside `312pt` without horizontal crowding; when the walkthrough finishes, inactive navigation buttons hide and only `닫기` remains.
+  - Explicit buttons (`FirstMouseButton` so one click works even when the Tutor Pane is non-key) and SF Symbol vector header controls (`chevron.down`/`chevron.right`, `xmark` / `Esc`) each carry explicit Korean `accessibilityLabel` and `toolTip` metadata.
 
 ## 6. MCP Tool Contract (`tutor`)
 
@@ -172,12 +179,12 @@ Returns concise human-readable text summary in `content[0].text` plus `structure
 
 ## 7. Implementation Layout (`mac-cu-src/`)
 
-1. `TutorModel.swift` — Pure Swift domain model, state machine, target-spec parser, AX expectation evaluator, secure-role redaction rules, and JSON serializer (zero AppKit imports).
-2. `TutorLayout.swift` — Pure Swift geometry engine (`placePane`, `placeCallout`, `spotlightCutout`, off-screen edge calculation, collision avoidance, screen clamping).
-3. `TutorOverlay.swift` — AppKit `TutorSpotlightWindow` (click-through cutout scrim, double-stroke focus ring, reduced-motion brackets, callout badge) and `TutorPaneWindow` (Liquid Glass HUD panel, collapsible pill, checklist accordion, live status badge, explicit controls).
-4. `TutorRuntime.swift` — Coordinator wiring `TutorModel` + read-only AX tracker (`0.35s` polling timer + `NSWorkspace` activation observer + `kAXRaiseAction` foregrounding) + `wait` semaphore/condition + MCP `tutorTool(_:)` dispatch.
-5. `main.swift` & `Daemon.swift` — Register 5th tool `tutor`, allow `tutor` read-only protected-app bypass without weakening `get_app_state`/`act`/`decide`, add menu bar status & quick `"튜터 창 앞으로"` / `"튜터 종료"` actions, clean up on `quitDaemon()` and disconnect.
-6. `mac-computer-use/hooks/register.tsx` & `mac-computer-use/skills/mac-computer-use/references/tutor.md` & `SKILL.md` — Update tool map, concise skill guidance, manifests (`2.1.0`), `README.md`, `README.ko.md`, `docs/capability-ledger.md`, and `CHANGELOG.md`.
+1. `TutorModel.swift`: Pure Swift domain model, state machine, target-spec parser, AX expectation evaluator, secure-role redaction rules, and JSON serializer (zero AppKit imports).
+2. `TutorLayout.swift`: Pure Swift geometry engine (`placePane`, `placeCallout`, `spotlightCutout`, off-screen edge calculation, collision avoidance, screen clamping) and WCAG AA semantic color tokens (`TutorPalette`).
+3. `TutorOverlay.swift`: AppKit `TutorSpotlightWindow` (click-through cutout scrim, double-stroke focus ring, reduced-motion brackets, callout badge) and `TutorPaneWindow` (Liquid Glass HUD panel, collapsible pill, scrollable checklist accordion, live status strip with `다시 확인`/`창 앞으로`, explicit footer controls).
+4. `TutorRuntime.swift`: Coordinator wiring `TutorModel`, read-only AX tracker (`0.35s` polling timer + `NSWorkspace` activation observer + `kAXRaiseAction` foregrounding), `wait` condition, and MCP `tutorTool(_:)` dispatch.
+5. `main.swift` & `Daemon.swift`: Register 5th tool `tutor`, allow `tutor` read-only protected-app guidance without weakening `get_app_state`/`act`/`decide`, add menu bar status and quick `"튜터 창 앞으로"` / `"튜터 종료"` actions, and clean up on `quitDaemon()` and disconnect.
+6. `mac-computer-use/hooks/register.tsx`, `references/tutor.md`, `SKILL.md`, manifests (`2.1.0`), `README.md`, `README.ko.md`, `docs/capability-ledger.md`, and `CHANGELOG.md`.
 
 ## 8. Verification Plan
 
@@ -204,4 +211,9 @@ Returns concise human-readable text summary in `content[0].text` plus `structure
 
 ## 10. Figma Design Reference
 
-- Pending creation by Figma design pass (to be updated with Figma file URL, `file_key`, frame node IDs, and verified tokens).
+- **File URL**: https://www.figma.com/design/ldpJEydQ0KUFdS9Xl0cyuo (`file_key: ldpJEydQ0KUFdS9Xl0cyuo`)
+- **Variable Collection**: `mac-tutor / Semantic` (Light and Dark modes, 33 semantic color variables covering surfaces, scrims, `accent.*`, `ink.*`, and `fill.*`)
+- **Pages & Top-Level Frames**:
+  - `01 Tokens & Components` (`0:1`): Cover (`4:2`), Color Tokens (`4:6`), Typography & Geometry (`4:166`), Spotlight Anatomy (`6:2`), Reusable Components (`7:2` with component sets Status Pill `7:28`, Target Control Chip `7:67`, Step Row `7:115`, Action Button `7:171`, Icon Button `7:210`, Callout Badge `7:239`)
+  - `02 Tutor Pane States` (`2:2`): 6 states across Light and Dark modes (`9:71`, rows `9:78`, `9:166`, `9:254`, `9:349`, `9:448`, `9:569`)
+  - `03 Desktop Context & UI Focusing` (`2:3`): Scenario A Light System Settings privacy walkthrough (`10:72`), Scenario B Dark desktop app verified step (`11:95`), Spec Notes (`12:116`, `12:122`)

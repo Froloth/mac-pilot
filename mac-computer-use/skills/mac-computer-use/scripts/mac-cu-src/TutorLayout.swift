@@ -28,8 +28,9 @@ struct TutorRGB: Equatable {
     }
 }
 
-/// Design tokens (docs/design/mac-tutor.md §5.1). Ring colors are the spec's semantic accents (non-text, ≥ 3:1).
-/// Status text uses `text` colors that keep WCAG AA ≥ 4.5:1 on the opaque status chip in both appearances.
+/// Design tokens (docs/design/mac-tutor.md §5.1, synced with Figma `mac-tutor / Semantic`).
+/// Ring colors are semantic accents (non-text, ≥ 3:1). Status text uses `ink/*` tokens that keep WCAG AA ≥ 4.5:1
+/// on both tinted and opaque status chips in Light and Dark appearances.
 enum TutorPalette {
     static func ring(_ tone: TutorTone, dark: Bool) -> TutorRGB {
         switch tone {
@@ -39,25 +40,26 @@ enum TutorPalette {
         case .warning: TutorRGB(dark ? 0xFF9F0A : 0xB25000)
         }
     }
-    /// Light #007AFF (4.0:1) and #248A3D (4.4:1) miss AA as text on white, so light text darkens them.
+    /// Figma `ink/*`: Light #0058BC / #1A6E2E / #3F3CB8 / #8F4000; Dark #5AA9FF / #4FE07A / #A09EFF / #FFB340.
     static func text(_ tone: TutorTone, dark: Bool) -> TutorRGB {
         switch tone {
-        case .active: TutorRGB(dark ? 0x0A84FF : 0x0062CC)
-        case .verified: TutorRGB(dark ? 0x30D158 : 0x1F7A35)
-        case .protected: TutorRGB(dark ? 0x7D7AFF : 0x4B48C9)
-        case .warning: TutorRGB(dark ? 0xFF9F0A : 0xB25000)
+        case .active: TutorRGB(dark ? 0x5AA9FF : 0x0058BC)
+        case .verified: TutorRGB(dark ? 0x4FE07A : 0x1A6E2E)
+        case .protected: TutorRGB(dark ? 0xA09EFF : 0x3F3CB8)
+        case .warning: TutorRGB(dark ? 0xFFB340 : 0x8F4000)
         }
     }
     /// Opaque background of the status chip and callout pill.
     static func chipBackground(dark: Bool) -> TutorRGB { TutorRGB(dark ? 0x1C1C1E : 0xFFFFFF) }
-    /// Filled primary 다음/완료 button once a step is verified; white title on it.
-    static let verifiedFill = TutorRGB(0x1F7A35)
+    /// Figma `fill.verified`: filled primary 다음/완료 button once a step is verified; white title on it (5.33:1).
+    static let verifiedFill = TutorRGB(0x1E7B34)
     static let white = TutorRGB(0xFFFFFF)
     static func scrimAlpha(dark: Bool) -> Double { dark ? 0.34 : 0.22 }
 }
 
 enum TutorLayout {
-    static let paneWidth: CGFloat = 340, collapsedHeight: CGFloat = 44, minPaneHeight: CGFloat = 208, maxPaneHeight: CGFloat = 340
+    static let paneWidth: CGFloat = 340, collapsedHeight: CGFloat = 44, minPaneHeight: CGFloat = 208
+    static let maxPaneHeight: CGFloat = 340, maxExpandedPaneHeight: CGFloat = 460, checklistMaxHeight: CGFloat = 136
     static let dockGap: CGFloat = 12, cutoutOutset: CGFloat = 5, cutoutRadius: CGFloat = 10
     static let spotlightMargin: CGFloat = 16, calloutGap: CGFloat = 6
 

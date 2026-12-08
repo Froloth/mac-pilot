@@ -8,6 +8,7 @@ extension TutorRGB {
     func cg(alpha: CGFloat = 1) -> CGColor { CGColor(srgbRed: r, green: g, blue: b, alpha: alpha) }
 }
 private func isDark(_ appearance: NSAppearance) -> Bool { appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua }
+private final class FlippedClipView: NSClipView { override var isFlipped: Bool { true } }
 
 // MARK: - Spotlight
 
@@ -192,7 +193,8 @@ final class TutorPaneWindow: NSPanel {
     private let pillBox = NSView(), statusBox = NSView(), statusLabel = makeLabel(size: 12, weight: .semibold)
     private let titleLabel = makeLabel(size: 15, weight: .semibold, wrap: true)
     private let detailLabel = makeLabel(size: 12.5, color: .secondaryLabelColor, wrap: true)
-    private let checklist = NSStackView()
+    private let checklist = NSStackView(), checklistScroll = NSScrollView()
+    private var checklistHeightConstraint: NSLayoutConstraint?
     private(set) var collapseButton: FirstMouseButton!, closeButton: FirstMouseButton!, frontButton: FirstMouseButton!
     private(set) var chipButton: FirstMouseButton!, checklistButton: FirstMouseButton!
     private(set) var prevButton: FirstMouseButton!, recheckButton: FirstMouseButton!, skipButton: FirstMouseButton!, primaryButton: FirstMouseButton!
@@ -243,21 +245,29 @@ final class TutorPaneWindow: NSPanel {
                                      stepPill.trailingAnchor.constraint(equalTo: pillBox.trailingAnchor, constant: -7),
                                      stepPill.centerYAnchor.constraint(equalTo: pillBox.centerYAnchor),
                                      pillBox.heightAnchor.constraint(equalToConstant: 20)])
-        collapseButton = button("▾", ax: "튜터 창 접기", tip: "접기", #selector(tapCollapse))
-        closeButton = button("✕", ax: "튜터 닫기", tip: "닫기 (Esc)", #selector(tapClose))
-        for b in [collapseButton!, closeButton!] { b.isBordered = false; b.font = .systemFont(ofSize: 13, weight: .semibold); b.widthAnchor.constraint(equalToConstant: 22).isActive = true }
+        collapseButton = button("", ax: "튜터 창 접기", tip: "접기", #selector(tapCollapse))
+        closeButton = button("", ax: "튜터 닫기", tip: "닫기 (Esc)", #selector(tapClose))
+        let symbolConfig = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+        collapseButton.image = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: "튜터 창 접기")?.withSymbolConfiguration(symbolConfig)
+        closeButton.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "튜터 닫기")?.withSymbolConfiguration(symbolConfig)
+        for b in [collapseButton!, closeButton!] {
+            b.isBordered = false; b.imagePosition = .imageOnly; b.contentTintColor = .secondaryLabelColor
+            b.widthAnchor.constraint(equalToConstant: 22).isActive = true; b.heightAnchor.constraint(equalToConstant: 22).isActive = true
+        }
         let top = NSStackView(views: [icon, appLabel, pillBox, collapseButton, closeButton])
         top.orientation = .horizontal; top.spacing = 8; top.alignment = .centerY
         top.heightAnchor.constraint(equalToConstant: 28).isActive = true
 
         statusBox.wantsLayer = true; statusBox.layer?.cornerRadius = 8
+        statusLabel.lineBreakMode = .byTruncatingTail; statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        recheckButton = button("다시 확인", ax: "현재 단계 다시 확인", tip: "다시 확인 (⌘R)", #selector(tapRecheck)); recheckButton.controlSize = .small
         frontButton = button("창 앞으로", ax: "대상 창 앞으로 가져오기", #selector(tapFront)); frontButton.controlSize = .small
-        let statusRow = NSStackView(views: [statusLabel, NSView(), frontButton])
-        statusRow.orientation = .horizontal; statusRow.alignment = .centerY; statusRow.edgeInsets = NSEdgeInsets(top: 3, left: 8, bottom: 3, right: 6)
+        let statusRow = NSStackView(views: [statusLabel, NSView(), recheckButton, frontButton])
+        statusRow.orientation = .horizontal; statusRow.spacing = 6; statusRow.alignment = .centerY; statusRow.edgeInsets = NSEdgeInsets(top: 3, left: 8, bottom: 3, right: 6)
         statusRow.translatesAutoresizingMaskIntoConstraints = false; statusBox.addSubview(statusRow)
         NSLayoutConstraint.activate([statusRow.leadingAnchor.constraint(equalTo: statusBox.leadingAnchor), statusRow.trailingAnchor.constraint(equalTo: statusBox.trailingAnchor),
                                      statusRow.topAnchor.constraint(equalTo: statusBox.topAnchor), statusRow.bottomAnchor.constraint(equalTo: statusBox.bottomAnchor),
-                                     statusBox.heightAnchor.constraint(greaterThanOrEqualToConstant: 26)])
+                                     statusBox.heightAnchor.constraint(greaterThanOrEqualToConstant: 28)])
         statusLabel.setAccessibilityRole(.staticText)
 
         for l in [titleLabel, detailLabel] { l.maximumNumberOfLines = 2; l.lineBreakMode = .byTruncatingTail; l.preferredMaxLayoutWidth = TutorLayout.paneWidth - 32 }
@@ -268,19 +278,24 @@ final class TutorPaneWindow: NSPanel {
         chipButton.heightAnchor.constraint(equalToConstant: 26).isActive = true
         checklistButton = button("단계 목록 ▸", ax: "단계 목록 펼치기", #selector(tapChecklist))
         checklistButton.isBordered = false; checklistButton.font = .systemFont(ofSize: 11.5, weight: .medium); checklistButton.contentTintColor = .secondaryLabelColor
-        checklist.orientation = .vertical; checklist.alignment = .leading; checklist.spacing = 3; checklist.isHidden = true
+        checklist.orientation = .vertical; checklist.alignment = .leading; checklist.spacing = 3
+        let clip = FlippedClipView(); clip.drawsBackground = false; checklistScroll.contentView = clip
+        checklistScroll.drawsBackground = false; checklistScroll.borderType = .noBorder
+        checklistScroll.hasVerticalScroller = true; checklistScroll.autohidesScrollers = true
+        checklistScroll.documentView = checklist; checklistScroll.isHidden = true
+        checklistHeightConstraint = checklistScroll.heightAnchor.constraint(equalToConstant: 0)
+        checklistHeightConstraint?.isActive = true
 
         prevButton = button("이전", ax: "이전 단계로 돌아가기", tip: "이전 (⌘←)", #selector(tapPrev))
-        recheckButton = button("다시 확인", ax: "현재 단계 다시 확인", tip: "다시 확인 (⌘R)", #selector(tapRecheck))
         skipButton = button("건너뛰기", ax: "이 단계 건너뛰기", #selector(tapSkip))
         primaryButton = button("다음", ax: "다음 단계로", tip: "다음 (⌘→)", #selector(tapNext))
-        footer.setViews([prevButton, recheckButton, skipButton, NSView(), primaryButton], in: .leading)
+        footer.setViews([prevButton, skipButton, NSView(), primaryButton], in: .leading)
         footer.orientation = .horizontal; footer.spacing = 6; footer.alignment = .centerY
 
         stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 8
         stack.edgeInsets = NSEdgeInsets(top: 8, left: 16, bottom: 12, right: 12)
-        stack.setViews([top, statusBox, titleLabel, detailLabel, chipButton, checklistButton, checklist, footer], in: .top)
-        for v in [top, statusBox, chipButton!, footer] { v.widthAnchor.constraint(equalToConstant: TutorLayout.paneWidth - 28).isActive = true }
+        stack.setViews([top, statusBox, titleLabel, detailLabel, chipButton, checklistButton, checklistScroll, footer], in: .top)
+        for v in [top, statusBox, chipButton!, checklistScroll, footer] { v.widthAnchor.constraint(equalToConstant: TutorLayout.paneWidth - 28).isActive = true }
         for v in [titleLabel, detailLabel] { v.widthAnchor.constraint(equalToConstant: TutorLayout.paneWidth - 32).isActive = true }
         stack.translatesAutoresizingMaskIntoConstraints = false; glass.addSubview(stack)
         NSLayoutConstraint.activate([stack.leadingAnchor.constraint(equalTo: glass.leadingAnchor), stack.topAnchor.constraint(equalTo: glass.topAnchor),
@@ -335,14 +350,32 @@ final class TutorPaneWindow: NSPanel {
         statusBox.isHidden = isCollapsed; titleLabel.isHidden = isCollapsed; checklistButton.isHidden = isCollapsed; footer.isHidden = isCollapsed
         detailLabel.isHidden = isCollapsed || c?.detail == nil
         chipButton.isHidden = isCollapsed || c?.finished != false
-        checklist.isHidden = isCollapsed || !isChecklistExpanded
-        frontButton.isHidden = c?.showRecover != true
-        collapseButton.title = isCollapsed ? "▸" : "▾"
+        let showChecklist = !isCollapsed && isChecklistExpanded
+        checklistScroll.isHidden = !showChecklist
+        if showChecklist {
+            checklist.layoutSubtreeIfNeeded()
+            let contentHeight = ceil(checklist.fittingSize.height)
+            checklist.frame = CGRect(x: 0, y: 0, width: TutorLayout.paneWidth - 28, height: contentHeight)
+            checklistHeightConstraint?.constant = min(contentHeight, TutorLayout.checklistMaxHeight)
+        } else {
+            checklistHeightConstraint?.constant = 0
+        }
+        let finished = c?.finished == true
+        let recover = c?.showRecover == true
+        frontButton.isHidden = !recover
+        recheckButton.isHidden = finished || recover
+        prevButton.isHidden = finished
+        skipButton.isHidden = finished
+        let symbolConfig = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+        collapseButton.image = NSImage(systemSymbolName: isCollapsed ? "chevron.right" : "chevron.down",
+                                       accessibilityDescription: isCollapsed ? "튜터 창 펼치기" : "튜터 창 접기")?.withSymbolConfiguration(symbolConfig)
         collapseButton.setAccessibilityLabel(isCollapsed ? "튜터 창 펼치기" : "튜터 창 접기")
+        collapseButton.toolTip = isCollapsed ? "펼치기" : "접기"
         checklistButton.title = isChecklistExpanded ? "단계 목록 ▾" : "단계 목록 ▸"
         checklistButton.setAccessibilityLabel(isChecklistExpanded ? "단계 목록 접기" : "단계 목록 펼치기")
         stack.layoutSubtreeIfNeeded()
-        let height = isCollapsed ? TutorLayout.collapsedHeight : max(TutorLayout.minPaneHeight, ceil(stack.fittingSize.height))
+        let rawHeight = max(TutorLayout.minPaneHeight, ceil(stack.fittingSize.height))
+        let height = isCollapsed ? TutorLayout.collapsedHeight : min(rawHeight, TutorLayout.maxExpandedPaneHeight)
         if abs(frame.height - height) > 0.5 {
             let top = frame.maxY
             place(CGRect(x: frame.minX, y: top - height, width: TutorLayout.paneWidth, height: height))

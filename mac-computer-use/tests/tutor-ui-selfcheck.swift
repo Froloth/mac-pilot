@@ -120,12 +120,27 @@ struct TutorUISelfcheck {
         check(pane.statusText == "⚠ 창/요소 확인 필요" && !pane.frontButton.isHidden, "warning state shows 창 앞으로")
         actions.removeAll(); pane.frontButton.performClick(nil); check(actions == [.bringFront], "창 앞으로 → bringFront")
 
-        // 5. Collapsed pill and expanded checklist.
+        // 5. Collapsed pill, expanded checklist (including 20-step scroll cap), and finished state.
         pane.render(TutorPaneContent(engine: engine), appIcon: nil)
         let expandedHeight = pane.frame.height
         actions.removeAll(); pane.checklistButton.performClick(nil)
         check(actions == [.checklist(true)] && pane.isChecklistExpanded && pane.frame.height > expandedHeight, "checklist expands the pane")
         check(pane.checklistRowTexts == ["✓ 1. 손쉬운 사용을 엽니다", "✓ 2. mac-cu 스위치를 켭니다", "○ 3. 암호를 직접 입력합니다", "○ 4. 결과를 확인합니다"], "checklist rows \(pane.checklistRowTexts)")
+        check(pane.frame.height <= TutorLayout.maxExpandedPaneHeight, "expanded checklist stays within max height \(pane.frame.height)")
+        // 20-step checklist caps height and scrolls instead of overflowing the screen.
+        let many = try! TutorEngine.start(title: "긴 안내", app: "Calculator", bundleID: "com.apple.calculator",
+                                          steps: (1...20).map { ["title": "단계 \($0) 진행"] })
+        pane.render(TutorPaneContent(engine: many), appIcon: nil)
+        check(pane.frame.height <= TutorLayout.maxExpandedPaneHeight, "20-step checklist stays bounded (\(pane.frame.height))")
+        // Completed state hides prev/skip/recheck and leaves only 닫기.
+        var doneEngine = try! TutorEngine.start(title: nil, app: "Calculator", bundleID: "com.apple.calculator", steps: [["title": "완료"]])
+        try! doneEngine.advance(by: .user)
+        pane.render(TutorPaneContent(engine: doneEngine), appIcon: nil)
+        check(pane.prevButton.isHidden && pane.skipButton.isHidden && pane.recheckButton.isHidden && pane.primaryButton.title == "닫기", "finished state shows only 닫기")
+        // Verify footer buttons fit inside the 312 pt inner width without overlap.
+        pane.render(TutorPaneContent(engine: engine), appIcon: nil)
+        let footerMaxX = [pane.prevButton!, pane.skipButton!, pane.primaryButton!].map { $0.frame.maxX }.max() ?? 0
+        check(footerMaxX <= TutorLayout.paneWidth - 28 + 0.5, "footer buttons fit inside 312 pt (\(footerMaxX))")
         let top = pane.frame.maxY
         actions.removeAll(); pane.collapseButton.performClick(nil)
         check(actions == [.collapse(true)] && pane.isCollapsed && pane.frame.height == 44 && pane.frame.width == 340 && abs(pane.frame.maxY - top) < 0.5, "collapsed 340 × 44 pill keeps its top edge")
