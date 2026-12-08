@@ -35,6 +35,8 @@ isolated python3 "$tests/native_check_support.py" --selfcheck "$out/decision-set
 python3 "$tests/check-decision-answer.py"
 python3 -B "$tests/setup-signing-selfcheck.py"
 python3 -B "$tests/setup-icon-selfcheck.py"
-python3 -B "$tests/status-item-popover/run.py" --output-parent "$out"
+if [[ "${1:-}" == "--live" || "${MAC_PILOT_LIVE_DESKTOP_CHECKS:-0}" == "1" ]]; then
+    python3 -B "$tests/status-item-popover/run.py" --output-parent "$out"
+fi
 git diff --check
 echo "check.sh: all desktop checks passed"

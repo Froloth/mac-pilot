@@ -114,8 +114,8 @@ func checkDesktopChain(_ target: Session, _ app: String, _ directory: URL, _ pre
     let partial = try begin()
     let valid = try click("fixture.always")
     let failure = try request("act", ["chain": partial, "actions": valid + [["type": "invalid-fixture-action"]] + valid], reject: true)
-    let progress = failure["structuredContent"] as? [String: Int]
-    try require(progress?["completed"] == 1 && progress?["skipped"] == 1 && progress?["failedStep"] == 2,
+    let progress = failure["structuredContent"] as? [String: Any]
+    try require(progress?["completed"] as? Int == 1 && progress?["skipped"] as? Int == 1 && progress?["failedStep"] as? Int == 2,
                 "Partial failure must report completed, failed and skipped actions.")
     try focus(previous)
     try require(try read().contains("fixture.always 5"), "Partial failure duplicated an effect.")

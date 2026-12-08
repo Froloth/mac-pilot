@@ -1,6 +1,6 @@
 # Capability ledger
 
-Index of the desktop capability that `mac-computer-use` 2.0.0 delivers and how this repository checks it. Every row cites a check, contract or reference in this repository. `scripts/check.sh` runs every check named below. Update this ledger when a check or contract changes.
+Index of the desktop capability that `mac-computer-use` 2.0.0 delivers and how this repository checks it. Every row cites a check, contract or reference in this repository. `scripts/check.sh` runs every headless/unit check below (and `decision-settings-selfcheck`); `scripts/check.sh --live` adds the live foreground `status-item-popover` check. Update this ledger when a check or contract changes.
 
 Status: `Delivered` = a repository check or release contract covers it; `Refused` = the product deliberately declines it; `Moved` = no longer in this repository; `not measured` = no check covers it.
 Evidence: `desktop run` = bounded check against a real AppKit fixture on the user's desktop; `headless` = compiled self-check with fakes or mocks, no GUI and no daemon socket; `unit` = Python unit test; `contract` = design or reference document only.
