@@ -14,9 +14,10 @@ These instructions apply to this repository's desktop test apps and persistent p
 
 - Run one foreground check at a time on an unlocked, awake desktop. Keep the existing input/focus checks. If the app loses focus, stop input rather than activating repeatedly or relaxing the checks.
 - Use a parent process watchdog; an in-app timer cannot protect a blocked main thread or a recursively launched copy. Declare a wall-clock deadline and exact executable instance budget before launch. The current runners allow one root and one short-lived permission helper. A deadline breach, third instance, unexpected exit or interruption must fail the run and clean its owned processes.
-- Identify processes by the resolved executable path within that run's unique output directory, plus the process group the launcher created. Freeze matching app instances before killing them so they cannot continue spawning while cleanup proceeds. Never use broad names such as `Simulator`, `mac-cu`, `python` or `Check`, terminate the installed app, or reset Dock state.
+- Identify processes by the resolved executable path within that run's unique output directory, plus the process group the launcher created. Freeze matching app instances before killing them so they cannot continue spawning while cleanup proceeds. Never use broad names such as `mac-cu`, `python` or `Check`, terminate the installed app, or reset Dock state.
 - Persistent preview windows still need a parent watchdog, singleton enforcement and a finite lifetime. A successful `open` command is not permission to leave an unmonitored app running indefinitely.
-- Simulator inventory reads are separate from device mutations. Claim a selected device for interaction and preserve other sessions' devices. Downloads, new device creation or booting are not substitutes for mock failure/cancellation checks.
+- Never connect to the installed daemon's `~/Library/Application Support/mac-cu/daemon.sock` from a check. Probe MCP replies in process (`check-mcp-tools.py`) and redirect `HOME`/`CFFIXED_USER_HOME` into the run's output directory for compiled checks.
+- Do not boot, claim or drive Xcode Simulator devices from this repository's checks; that work belongs to `Froloth/GestureHub`.
 
 ## If duplicate icons/windows or relaunch occurs
 
@@ -32,6 +33,6 @@ The user has given standing authorization to replace the global mac-cu app after
 
 Run `python3 -m unittest discover -s scripts/tests -p test_native_check_safety.py -v` before GUI work. Its fixtures are command-line executables without AppKit, use a fixed fan-out rather than recursive spawning, and check helper/unknown/inherited entry, instance budget, timeout, interruption, orphan cleanup and unrelated process survival. The full repository check includes these tests.
 
-The preparation-manager harness once removed all production executable dispatch. Its menu asked the executable to run `--check-screen-recording`; the child re-entered the GUI test, which checked the permission again. This formed a linear chain of app instances and Dock icons. The shared dispatch generator, inherited-entry guard and independent watchdog protect separate failure points in that chain. Both the manager check and existing LCD runner must use them.
+A former window harness once removed all production executable dispatch. Its menu asked the executable to run `--check-screen-recording`; the child re-entered the GUI test, which checked the permission again. This formed a linear chain of app instances and Dock icons. The shared dispatch generator, inherited-entry guard and independent watchdog protect separate failure points in that chain. Every desktop runner (`status-item-popover/run.py`, `check-mcp-tools.py` and `native_check_support.py --selfcheck`) must use them.
 
 감시기의 신호 handler는 `RuntimeError`를 상속한 `NativeCheckInterrupted`를 발생시킨다. 이를 `InterruptedError`로 바꾸지 않는다. `InterruptedError`는 `OSError`를 상속하므로 CPython의 `Popen.poll()`이 `waitpid`를 확인하는 중에 잡아버릴 수 있다. 회귀 검사는 그 위치에서 실제 신호를 보내고 중단 및 소유 프로세스 정리를 확인한다.

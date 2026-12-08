@@ -1,11 +1,11 @@
 ---
 name: mac-computer-use
-description: Operate Mac apps, browser pages, iOS web views, and physical iPhones, iPads and Apple Watch with the mac-cu MCP server. Use for desktop UI tasks without a better API or CLI, web view inspection, XCTest UI automation, input and screenshots on connected iPhones, iPads or paired Apple Watch, or mac-cu setup, modes and simulator preparation. Route iOS Simulator app launch, logs, test data and change verification through simulator-pilot.
+description: Operate Mac desktop apps and desktop browser pages with the mac-cu MCP server: accessibility reads and input (get_app_state, act), browser DOM and JavaScript through apple_events, extension or devtools, and opt-in OpenAI decide/verify. Use for Mac UI tasks without a better API or CLI, or for mac-cu setup and modes. Xcode Simulator and physical Apple device (iPhone, iPad, Apple Watch, Apple TV, Vision Pro) automation lives in Froloth/GestureHub.
 ---
 
 # Mac Computer Use
 
-`mac-cu` (`scripts/mac-cu-src`) is this skill's MCP server (Claude Code `mcp__mac-cu__*`, Codex `mcp__mac_cu__*`). Tools: `get_app_state`, `act`, `browser`, `simulator`, `webinspector`, `device`, `sensor_replay`, `decide`. Apps run in the background; the user's pointer, keyboard and front window stay untouched. Simulators and USB web views need no AX or Screen Recording permission.
+`mac-cu` (`scripts/mac-cu-src`) is this skill's MCP server (Claude Code `mcp__mac-cu__*`, Codex `mcp__mac_cu__*`). Tools: `get_app_state`, `act`, `browser`, `decide`. Apps run in the background; the user's pointer, keyboard and front window stay untouched.
 
 **Read ONLY the one reference for your task** (setup first if tools are missing):
 
@@ -13,14 +13,14 @@ description: Operate Mac apps, browser pages, iOS web views, and physical iPhone
 | --- | --- |
 | Tools missing, permissions, approval, modes, errors | [setup](references/setup.md) |
 | Mac app UI (`get_app_state`, `act`) | [apps](references/apps.md) |
-| Web page (`browser`) | [browser](references/browser.md) |
+| Web page in a desktop browser (`browser`) | [browser](references/browser.md) |
 | `decide`, `verify`, OpenAI key | [verify-decide](references/verify-decide.md) |
 
 Rules:
 - Prefer a command, API or file; use UI only without another way in. No AppleScript, `osascript` or System Events for UI.
-- Read the tree (`act`/`get_app_state`, `browser page`, `simulator describe`) before a screenshot; use `act` delta results, `browser` `read:true`, `simulator` `describe:true`. Screenshot only for what the tree omits.
+- Read the tree (`act`/`get_app_state`, `browser page`) before a screenshot; use `act` delta results and `browser` `read:true`. Screenshot only for what the tree omits.
 - The first use of an app per session shows mac-cu's approval dialog. Denied or no answer in 3 min: stop and tell the user; no workaround.
 - Ask right before deleting, sending, paying, changing settings (browser too), uploading files, or typing passwords/personal data.
-- Use only the target the user named; confirm results with a fresh tree or screenshot. Never open Xcode Device Hub for a physical device.
+- Use only the target the user named; confirm results with a fresh tree or screenshot.
 - `decide`/`verify` send screen data to OpenAI: get the user's authorization.
-- Simulator app launch, logs, test data, verification: simulator-pilot.
+- Xcode Simulator and physical Apple devices (iPhone, iPad, Apple Watch, Apple TV, Vision Pro) are out of scope since 2.0.0: use `Froloth/GestureHub`. Do not drive the Simulator app or Xcode device windows with `act`.

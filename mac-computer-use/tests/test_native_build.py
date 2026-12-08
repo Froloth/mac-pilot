@@ -37,7 +37,7 @@ class NativeBuildTests(unittest.TestCase):
         self.assertIn('main.swift', names)
         self.assertEqual([p for p in SOURCE.iterdir() if p.is_dir()], [])
         self.assertEqual(sorted(p.name for p in SOURCE.iterdir()), names)
-        self.assertFalse([n for n in names if n.startswith(('Simulator', 'Physical', 'Device', 'WebInspector', 'SensorReplay', 'XCTest'))])
+        self.assertFalse([n for n in names if n.startswith(('Simulator', 'Physical', 'Device', 'WebInspector', 'Sensor', 'XCTest'))])
 
 
 if __name__ == '__main__':

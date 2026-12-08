@@ -1,15 +1,16 @@
 # Mac Pilot
 
-Codex와 Claude Code용 Mac 자동화·iOS 시뮬레이터 독립 프로젝트입니다. `mac-computer-use`와 `simulator-pilot` 두 패키지를 이 저장소에서 개발하고 직접 배포합니다.
+Codex와 Claude Code용 Mac 데스크톱·데스크톱 브라우저 자동화 독립 프로젝트입니다. `mac-computer-use` 패키지를 이 저장소에서 개발하고 직접 배포합니다.
 
 [English](README.md) | 한국어
+
+> **2.0.0 분리:** Xcode 시뮬레이터와 실물 Apple 기기(iPhone, iPad, Apple Watch, Apple TV, Vision Pro) 자동화는 [Froloth/GestureHub](https://github.com/Froloth/GestureHub)로 옮겼습니다. Simulator Pilot Plugin([이전 안내](docs/installation.md#migrating-from-1x-to-200))과 `simulator`, `device`, `webinspector`, `sensor_replay` MCP 도구는 제거했습니다. 시뮬레이터 실행·로그·입력·예산과 실기기 작업은 GestureHub를 사용합니다.
 
 ## 설치
 
 ```sh
 codex plugin marketplace add Froloth/mac-pilot --ref main
 codex plugin add mac-computer-use@mac-pilot
-codex plugin add simulator-pilot@mac-pilot
 codex plugin list --json
 ```
 
@@ -17,8 +18,11 @@ Plugin 설치 후 설치된 전체 패키지 안의 setup을 실행하고 필요
 
 ## 기능
 
-- 선택적 OpenAI Decisions 판단·검증: API 키는 Keychain에 저장합니다. 설정의 연결 확인은 합성 텍스트만 전송하며 요청 본문·검증된 응답·시간·오류를 표시합니다. 일반 AX/HID 조작에는 API 키가 필요하지 않습니다.
+- [mac-computer-use](mac-computer-use/skills/mac-computer-use/SKILL.md) 2.0.0: Mac 데스크톱 앱 접근성 읽기·조작(`get_app_state`, `act`), 데스크톱 브라우저 DOM·JavaScript(`browser`의 `apple_events`, `extension`, `devtools` 엔진), 선택적 OpenAI 판단(`decide`, `verify`).
+- OS 보안·시스템 설정·암호·승인 화면, 초점이 있는 보안 입력 필드, 자격 증명 시트에는 입력을 보내지 않습니다.
+- 선택적 OpenAI Decisions 판단·검증: API 키는 Keychain에 저장합니다. 설정의 연결 확인은 합성 텍스트만 전송하며 요청 본문·검증된 응답·시간·오류를 표시합니다. 일반 데스크톱 접근성 조작에는 API 키가 필요하지 않습니다.
 
+소스 패키지가 곧 배포 경로이며 중복 미러를 만들지 않습니다. 개인 프로필·캡처·생성 실행 파일은 로컬에 보존하고 배포에서 제외합니다. [기능 원장](docs/capability-ledger.md)과 [개발·릴리스 명령](docs/releasing.md)을 참고하세요.
 
 ## 라이선스
 
