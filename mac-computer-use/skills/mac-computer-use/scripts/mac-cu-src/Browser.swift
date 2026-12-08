@@ -271,11 +271,13 @@ private final class AppleEventsBrowser: BrowserEngine {
     override func tabs() throws -> String {
         let raw = try script("""
             set out to ""
+            -- Inside a browser's tell block, the word tab names its tab class, not the character.
+            set sep to character id 9
             repeat with w from 1 to count of windows
               try
                 set a to \(safari ? "index of current tab of window w" : "active tab index of window w")
                 repeat with t from 1 to count of tabs of window w
-                  set out to out & (w as text) & "." & (t as text) & tab & ((t = a) as text) & tab & (\(safari ? "name" : "title") of tab t of window w) & tab & (URL of tab t of window w) & linefeed
+                  set out to out & (w as text) & "." & (t as text) & sep & ((t = a) as text) & sep & (\(safari ? "name" : "title") of tab t of window w) & sep & (URL of tab t of window w) & linefeed
                 end repeat
               end try
             end repeat
@@ -605,7 +607,7 @@ private final class ChromeExtension: CDPEngine {
     override var pid: pid_t? { chromePID }
     private let endpoint: URL
     init(profile: String?) throws {
-        let chrome = try session(for: "Google Chrome")
+        let chrome = try session(for: "com.google.Chrome")
         chromePID = chrome.app.processIdentifier
         endpoint = try Self.select(profile: profile)
         super.init(appName: chrome.name)
@@ -683,7 +685,7 @@ private final class ChromeExtension: CDPEngine {
 
 func browserEngine(_ name: String?, browser: String?, profile: String? = nil, action: String = "page") throws -> BrowserEngine {
     switch name ?? "apple_events" {
-    case "apple_events": return try AppleEventsBrowser(name: browser ?? "Google Chrome")
+    case "apple_events": return try AppleEventsBrowser(name: browser ?? "com.google.Chrome")
     case "devtools": return try DevTools.connect(action: action)
     case "extension": return try ChromeExtension(profile: profile)
     default: throw ToolError("engine is \"apple_events\", \"extension\" or \"devtools\".")

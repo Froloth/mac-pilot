@@ -28,6 +28,8 @@ swiftc -parse-as-library "${products[@]}" "$out/main-definitions.swift" "$tests/
 (cd "$out" && isolated ./security-broker)
 swiftc -parse-as-library "$src/Browser.swift" "$src/Support.swift" "$tests/browser-safety-selfcheck.swift" -o "$out/browser-safety"
 isolated "$out/browser-safety"
+swiftc -parse-as-library "$src/AppMatching.swift" "$tests/app-matching-selfcheck.swift" -o "$out/app-matching"
+isolated "$out/app-matching"
 swiftc "$src/DecisionService.swift" "$tests/decision-service-selfcheck.swift" -o "$out/decision-service"
 isolated "$out/decision-service"
 swiftc -parse-as-library "$src/DecisionService.swift" "$src/DecisionSettingsWindow.swift" "$tests/native-selfcheck-entry.swift" "$tests/decision-settings-selfcheck.swift" -o "$out/decision-settings"

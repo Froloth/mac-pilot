@@ -153,10 +153,12 @@ func resolvedPid(_ app: NSRunningApplication) -> pid_t {
     }
     return app.processIdentifier
 }
-func matches(_ app: NSRunningApplication, _ wanted: String) -> Bool {
-    [app.localizedName, app.bundleIdentifier, app.bundleURL?.deletingPathExtension().lastPathComponent, app.executableURL?.lastPathComponent]
-        .contains { $0?.lowercased() == wanted }
+func identity(_ app: NSRunningApplication) -> AppIdentity {
+    AppIdentity(localizedName: app.localizedName, bundleIdentifier: app.bundleIdentifier,
+                bundleName: app.bundleURL?.deletingPathExtension().lastPathComponent,
+                executableName: app.executableURL?.lastPathComponent, regular: app.activationPolicy == .regular)
 }
+func matches(_ app: NSRunningApplication, _ wanted: String) -> Bool { identity(app).matches(wanted) }
 func applicationURL(_ wanted: String) -> URL? {
     if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: wanted) { return url }
     for folder in ["/Applications", "/Applications/Utilities", "/System/Applications", "/System/Applications/Utilities", NSHomeDirectory() + "/Applications"] {
@@ -178,11 +180,17 @@ func session(for name: String) throws -> Session {
     let wanted = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     try axCheck(!wanted.isEmpty, "Give the app name, for example \"Calculator\".")
     let apps = DispatchQueue.main.sync { NSWorkspace.shared.runningApplications }
-    let cands = apps.filter { [.regular, .accessory].contains($0.activationPolicy) && matches($0, wanted) }
-    let exact = cands.filter { $0.bundleIdentifier?.lowercased() == wanted }, found = exact.isEmpty ? cands : exact
-    try axCheck(found.count <= 1, "Multiple running apps match \(name). Use the intended bundle ID: " + found.compactMap(\.bundleIdentifier).sorted().joined(separator: ", ") + ".")
-    let running = found.first != nil, app: NSRunningApplication
-    if let existing = found.first {
+    let visible = apps.filter { [.regular, .accessory].contains($0.activationPolicy) }
+    let matched: NSRunningApplication?
+    switch matchApp(visible.map(identity), wanted: wanted) {
+    case .none: matched = nil
+    case .one(let index): matched = visible[index]
+    case .ambiguous(let indices):
+        let ids = indices.compactMap { visible[$0].bundleIdentifier }.sorted().joined(separator: ", ")
+        throw ToolError("Multiple running apps match \(name). Use the intended bundle ID: \(ids).")
+    }
+    let running = matched != nil, app: NSRunningApplication
+    if let existing = matched {
         try checkProtectedApp(existing)
         try approve(existing.localizedName ?? name, bundleID: existing.bundleIdentifier); app = existing
     } else {

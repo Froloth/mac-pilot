@@ -15,6 +15,8 @@ mac-computer-use 2.0.0. `simulator-pilot` is removed.
 - 데스크톱·브라우저 안전 가드를 보강했다. 보호 대상 앱은 하드 차단하고, `AXSecureTextField`와 자격 증명 시트에는 입력을 보내지 않는다. 브라우저 `click`은 다른 요소가 가린 요소를 전송 전에 거부한다.
 - Chrome 확장에 `storage` 권한을 추가했다. 확장 프로필 ID를 저장하는 데만 쓴다. 확장을 다시 불러와 권한을 승인해야 한다.
 - mac-cu MCP 클라이언트는 데몬이 호출 도중 종료되면 대기 중인 요청마다 오류를 반환한다. 이전에는 호출이 끝나지 않았다.
+- Codex가 Claude Code 전용 훅 설정(`hooks/hooks.json`의 `modules`)을 읽으면서 시작 경고를 띄우던 문제를 `.codex-plugin/plugin.json`의 빈 인라인 훅 재정의로 수정했다(#1).
+- `browser` 도구가 Google Chrome을 안정적으로 찾고 제어하도록 `Info.plist`에 `NSAppleEventsUsageDescription`을 추가하고, 앱 이름 조회 시 보조 프로세스(`AlertNotificationService` 등)보다 일반 앱을 우선 선택(`AppMatching.swift`)하며, `apple_events` `tabs` 구분자를 `character id 9`로 고치고 `setup.py`의 데몬 종료 시점을 번들 교체 직전으로 옮겼다(#2).
 
 ## 1.9.0 — 2026-12-03
 

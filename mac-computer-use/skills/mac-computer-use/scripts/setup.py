@@ -17,6 +17,7 @@ INFO_PLIST = plistlib.dumps({
     "CFBundleExecutable": NAME, "CFBundleIdentifier": BUNDLE_ID, "CFBundleName": NAME,
     "CFBundleIconFile": "AppIcon", "CFBundlePackageType": "APPL", "CFBundleShortVersionString": "{version}",
     "LSUIElement": True, "NSPrincipalClass": "NSApplication", "NSHighResolutionCapable": True,
+    "NSAppleEventsUsageDescription": "mac-cu sends Apple Events to the browser you choose so that the browser tool can read and control its tabs.",
 }).decode()
 
 def _run(cmd, **kw): return subprocess.run(cmd, capture_output=True, text=True, **kw)
@@ -77,6 +78,10 @@ def build_app_icon(resources: Path) -> bool:
     except OSError as error: return _err(f"Could not build app icon: {error}")
     finally: shutil.rmtree(iconset, ignore_errors=True)
 
+def quit_daemon() -> None:
+    if SERVER.exists():
+        subprocess.run([str(SERVER), "--quit-daemon"], timeout=15)
+
 def build_app() -> bool:
     tmp = BUNDLE.with_name(BUNDLE.name + ".new")
     shutil.rmtree(tmp, ignore_errors=True)
@@ -96,6 +101,8 @@ def build_app() -> bool:
         if signed.returncode == 0: identity = signer; break
         if signer != "-": print(f"Could not sign with the Apple Development identity ({signed.stderr.strip()}); signing ad-hoc.")
     if not _ok(signed): return False
+    # Quit the old daemon right before swapping bundles so another call during the build cannot restart it.
+    quit_daemon()
     shutil.rmtree(BUNDLE, ignore_errors=True); os.rename(tmp, BUNDLE); shutil.copy2(SERVER, LOCAL); codesign("-", str(LOCAL))
     note = ("ad-hoc: after an update you may have to turn the Accessibility permission of mac-cu on again."
             if identity == "-" else "with your Apple Development identity.")
@@ -186,10 +193,8 @@ def main() -> int:
         if "claude" in agents: update_hooks(install=not args.uninstall, dry_run=True)
         print(f"Would {'remove' if args.uninstall else 'write'} {EXTENSION_FOLDER} and {HOST_MANIFEST}."); return 0
     names = " and ".join(APP_NAMES[a] for a in agents)
-    quit_daemon = lambda: SERVER.exists() and subprocess.run([str(SERVER), "--quit-daemon"], timeout=15)
     if not args.uninstall:
         if not shutil.which("swiftc"): fail("swiftc was not found. Install the Xcode command line tools: xcode-select --install")
-        quit_daemon()
         if not build_app(): fail("mac-cu-src did not build (see the messages above).")
         glow = build([HERE / "focus-overlay.swift"], HERE / "focus-overlay")
         print("Built the focus glow." if glow else "The focus glow did not build. mac-cu still works, with no glow.")
