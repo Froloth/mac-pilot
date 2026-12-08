@@ -14,11 +14,7 @@ description: Operate Mac apps, browser pages, iOS web views, and physical iPhone
 | Tools missing, permissions, approval, modes, errors | [setup](references/setup.md) |
 | Mac app UI (`get_app_state`, `act`) | [apps](references/apps.md) |
 | Web page (`browser`) | [browser](references/browser.md) |
-| Simulator screen input (`simulator`) | [simulator](references/simulator.md); LCD [device-window](references/device-window.md); **시뮬레이터 관리…** [simulator-preparation](references/simulator-preparation.md) |
-| iOS web view (`webinspector`) | [webinspector](references/webinspector.md) |
 | `decide`, `verify`, OpenAI key | [verify-decide](references/verify-decide.md) |
-| Physical iPhone/iPad/Watch (`device`) | [physical-device](references/physical-device.md) |
-| Sensor fixtures in a test app | [sensor-replay](references/sensor-replay.md) |
 
 Rules:
 - Prefer a command, API or file; use UI only without another way in. No AppleScript, `osascript` or System Events for UI.

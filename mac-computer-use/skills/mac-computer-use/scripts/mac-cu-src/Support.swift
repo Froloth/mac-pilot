@@ -73,7 +73,53 @@ func makeMenuItem(_ title: String, action: Selector? = nil, target: AnyObject? =
     return item
 }
 
-// MARK: - Unix socket & peer identity helpers (shared by Daemon, Browser, WebInspector)
+// MARK: - Agent identity (approval labels and the menu bar session list)
+
+struct AgentIdentity: Equatable {
+    var agent, session: String, project = "", thread = "", pid: Int32
+    var label: String { project.isEmpty ? agent : "\(agent) · \(project)" }
+    var json: [String: Any] { ["agent": agent, "session": session, "project": project, "thread": thread, "pid": Int(pid)] }
+    init(agent: String, session: String, project: String = "", thread: String = "", pid: Int32) {
+        (self.agent, self.session, self.project, self.thread, self.pid) = (agent, session, project, thread, pid)
+    }
+    init?(json: [String: Any]) {
+        guard let session = json["session"] as? String, !session.isEmpty, let pid = (json["pid"] as? NSNumber)?.int32Value, pid > 0 else { return nil }
+        self.init(agent: json["agent"] as? String ?? "?", session: session, project: json["project"] as? String ?? "",
+                  thread: json["thread"] as? String ?? "", pid: pid)
+    }
+    static func detect(environment env: [String: String], directory: String, parent: Int32, fallbackAgent: String? = nil) -> AgentIdentity {
+        let claude = env["CLAUDECODE"] != nil || env.keys.contains { $0.hasPrefix("CLAUDE_CODE_") }, codex = env.keys.contains { $0.hasPrefix("CODEX_") }
+        let session = ["CLAUDE_CODE_HOST_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "CODEX_SESSION_ID", "CODEX_THREAD_ID"]
+            .lazy.compactMap { env[$0] }.first { !$0.isEmpty } ?? "pid \(parent)"
+        return AgentIdentity(agent: claude ? "Claude Code" : codex ? "Codex" : fallbackAgent ?? "terminal", session: session,
+                             project: agentProjectName(env["CLAUDE_PROJECT_DIR"] ?? directory),
+                             thread: env["T3CODE_THREAD_ID"] ?? "", pid: Int32(env["CLAUDE_PID"] ?? "") ?? parent)
+    }
+}
+func agentProjectName(_ directory: String) -> String {
+    let start = URL(fileURLWithPath: directory).standardizedFileURL, home = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
+    var url = start
+    for _ in 0..<32 where url.path != "/" && url.path != home {
+        if FileManager.default.fileExists(atPath: url.appendingPathComponent(".git").path) { return url.lastPathComponent }
+        url = url.deletingLastPathComponent()
+    }
+    return start.path == "/" || start.path == home ? "" : start.lastPathComponent
+}
+func agentIdentity(hello: [String: Any], agent: String, peer: Int32, parent: (Int32) -> Int32 = parentProcess) -> AgentIdentity {
+    if let sent = (hello["identity"] as? [String: Any]).flatMap(AgentIdentity.init(json:)) { return sent }
+    let started = parent(peer), pid = started > 1 ? started : peer
+    return AgentIdentity(agent: agent, session: "pid \(pid)", pid: pid)
+}
+func parentProcess(of pid: Int32) -> Int32 {
+    var info = kinfo_proc(), size = MemoryLayout<kinfo_proc>.stride, name: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+    return pid > 0 && sysctl(&name, 4, &info, &size, nil, 0) == 0 && size > 0 ? info.kp_eproc.e_ppid : 0
+}
+func peerProcess(of fd: Int32) -> Int32 {
+    var pid: pid_t = 0, size = socklen_t(MemoryLayout<pid_t>.size)
+    return getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &size) == 0 ? pid : 0
+}
+
+// MARK: - Unix socket & peer identity helpers (shared by Daemon and Browser)
 
 func withAddress<T>(_ socket: URL, _ body: (UnsafePointer<sockaddr>, socklen_t) -> T) -> T {
     var addr = sockaddr_un()

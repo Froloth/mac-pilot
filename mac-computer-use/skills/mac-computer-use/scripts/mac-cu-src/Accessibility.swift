@@ -627,7 +627,7 @@ func act(_ actions: [[String: Any]], session: Session, foreground asked: Bool, s
          verify: [String: Any]? = nil, goal: String? = nil, chain: String? = nil,
          inputMode: String = modes()["input"] ?? "auto", admission: DesktopAttempt? = nil, fullTree: Bool = false) throws -> [String: Any] {
     try axCheck(session.pid != getpid(),
-                "act does not operate mac-cu's own windows (it would stop mac-cu). The simulator window is for the user to use; operate the simulator with the simulator tool.")
+                "act does not operate mac-cu's own windows (it would stop mac-cu).")
     try axCheck(!((asked || chain != nil) && inputMode == "background"),
                 "The user set mac-cu to the background only (`mac-cu --mode input=background`), so act does not use foreground. Tell the user what did not work in the background; the user can change the mode.")
     let client = try axNeed(currentSession, "Desktop input needs an active connection.")
@@ -698,4 +698,23 @@ func act(_ actions: [[String: Any]], session: Session, foreground asked: Bool, s
     let app = session.app.bundleIdentifier ?? session.name, safe = failedStale && !foreground && admission == nil
     return withEffect(result, .refused, hint: failedStale ? staleHint : nil,
                       next: safe ? .getAppState(app: app, screenshot: actions.contains { ["click_at", "drag"].contains($0.str("type") ?? "") }) : nil)
+}
+
+// MARK: - Bounded subprocess
+
+struct ShellResult { let status: Int32, output: String }
+func shell(_ path: String, _ arguments: [String], timeout: Double = 15) -> ShellResult {
+    let p = Process(), pipe = Pipe()
+    p.executableURL = URL(fileURLWithPath: path); p.arguments = arguments
+    p.standardOutput = pipe; p.standardError = pipe; p.standardInput = FileHandle.nullDevice
+    guard (try? p.run()) != nil else { return ShellResult(status: -1, output: "") }
+    let timer = DispatchWorkItem {
+        guard p.isRunning else { return }; p.terminate()
+        DispatchQueue.global().asyncAfter(deadline: .now() + 2) { if p.isRunning { kill(p.processIdentifier, SIGKILL) } }
+    }
+    DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: timer)
+    let data = pipe.fileHandleForReading.readDataToEndOfFile(); p.waitUntilExit(); timer.cancel()
+    let out = String(decoding: data, as: UTF8.self)
+    return p.terminationReason == .uncaughtSignal ? ShellResult(status: -1, output: out + "\nStopped after \(Int(timeout)) seconds.")
+                                                  : ShellResult(status: p.terminationStatus, output: out)
 }

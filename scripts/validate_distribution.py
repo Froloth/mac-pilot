@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Validate the two canonical Plugin packages and their marketplace contracts."""
+"""Validate the canonical mac-computer-use Plugin package and its marketplace contracts."""
 from __future__ import annotations
 import json, re, subprocess
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-ROOT, NAMES = Path(__file__).resolve().parents[1], ('mac-computer-use', 'simulator-pilot')
+ROOT, NAMES = Path(__file__).resolve().parents[1], ('mac-computer-use',)
 REPOSITORY = 'https://github.com/Froloth/mac-pilot'
 EXCLUDED = {'__pycache__', 'browser-profile', 'always-allow.txt', '.DS_Store'}
 
@@ -61,6 +61,6 @@ def validate(root: Path = ROOT):
     for rel in gfiles('ls-files', '-z'):
         if Path(rel).parts[0] in NAMES: assert distributable(rel), f'User/runtime data in Git: {rel}'
     assert re.fullmatch(r'\d+\.\d+\.\d+', (root / 'VERSION').read_text().strip())
-    print('PASS canonical packages, both marketplaces, manifests, trigger/UI metadata, local links and source-only delivery')
+    print('PASS canonical mac-computer-use package, both marketplaces, manifests, trigger/UI metadata, local links and source-only delivery')
 
 if __name__ == '__main__': validate()

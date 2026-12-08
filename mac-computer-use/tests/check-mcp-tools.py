@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""Compile mac-cu and probe its MCP initialize and tools/list replies without a daemon, socket or window.
+
+The production binary is compiled from the canonical sources and never run. A probe built from the same
+sources replaces only the command-line dispatch of main.swift (native_check_support.isolated_main) and calls
+handle() in process; it never reaches runClient(), runDaemon() or daemon.sock. HOME is redirected into the
+output directory, and the probe runs under the bounded parent watchdog.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+tests = Path(__file__).resolve().parent
+scripts = tests.parent / 'skills/mac-computer-use/scripts'
+sys.path[:0] = [str(tests), str(scripts)]
+from native_build import run_swift, sources
+from native_check_support import check_routes, isolated_main, run_owned
+
+EXPECTED = ['get_app_state', 'act', 'browser', 'decide']
+PROBE = r'''
+for request: [String: Any] in [["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": "2025-06-18"]],
+                               ["jsonrpc": "2.0", "id": 2, "method": "tools/list"]] {
+    let reply = handle(request) ?? [:]
+    let data = try! JSONSerialization.data(withJSONObject: reply, options: [.sortedKeys])
+    print("MCP " + String(decoding: data, as: UTF8.self))
+}
+exit(0)
+'''
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--output-parent', type=Path, default=None)
+    args = parser.parse_args()
+    out = Path(tempfile.mkdtemp(prefix='mac-cu-tools-', dir=args.output_parent)).resolve()
+    source = out / 'mac-cu-src'
+    shutil.copytree(scripts / 'mac-cu-src', source)
+    product = sources(source)
+
+    built = run_swift(['swiftc', *product, '-o', out / 'mac-cu'], capture_output=True, text=True, timeout=600)
+    if built.returncode:
+        sys.exit(f'mac-cu did not compile:\n{built.stderr}')
+    print(f'PASS mac-cu compiled from {len(product)} sources: {", ".join(p.name for p in product)}')
+
+    entry = out / 'main.swift'
+    entry.write_text(isolated_main((source / 'main.swift').read_text(), PROBE))
+    probe = out / 'mcp-probe'
+    built = run_swift(['swiftc', *(p for p in product if p.name != 'main.swift'), entry, '-o', probe],
+                      capture_output=True, text=True, timeout=600)
+    if built.returncode:
+        sys.exit(f'The MCP probe did not compile:\n{built.stderr}')
+
+    env = dict(os.environ, CFFIXED_USER_HOME=str(out), HOME=str(out))
+    log_path = out / 'probe.log'
+    with log_path.open('w') as log:
+        check_routes(probe, env, log)
+        status = run_owned(probe, ['--native-check'], environment=env, log=log, timeout=30, max_instances=1)
+    text = log_path.read_text()
+    if status:
+        sys.exit(f'The MCP probe exited {status}:\n{text}')
+    replies = {r['id']: r for r in (json.loads(line[4:]) for line in text.splitlines() if line.startswith('MCP '))}
+    info = replies[1]['result']['serverInfo']
+    if info.get('name') != 'mac-cu' or 'tools' not in replies[1]['result'].get('capabilities', {}):
+        sys.exit(f'Unexpected initialize reply: {replies[1]}')
+    names = [tool['name'] for tool in replies[2]['result']['tools']]
+    if names != EXPECTED:
+        sys.exit(f'tools/list returned {names}, expected {EXPECTED}.')
+    print(f'PASS MCP initialize: serverInfo {json.dumps(info, sort_keys=True)}')
+    print(f'PASS MCP tools/list: {json.dumps(names)}')
+    shutil.rmtree(out)
+
+
+if __name__ == '__main__':
+    main()

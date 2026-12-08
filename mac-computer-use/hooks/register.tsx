@@ -22,10 +22,7 @@ const CHOICES: [keyof Modes, string, [string, string][]][] = [
     ['off', '아무것도 표시하지 않습니다'],
   ]],
 ]
-const TOOLS: Record<string, string> = {
-  act: '앱 조작', get_app_state: '창 읽기', browser: '브라우저', simulator: '시뮬레이터',
-  webinspector: '웹 인스펙터', device: '실기기', sensor_replay: '센서 재생', decide: '판단',
-}
+const TOOLS: Record<string, string> = { act: '앱 조작', get_app_state: '창 읽기', browser: '브라우저', decide: '판단' }
 const MARK = { run: '●', ok: '✓', fail: '✗' } as const
 const TONE = { run: 'claude', ok: 'success', fail: 'error' } as const
 const clock = (at: number) => new Date(at).toTimeString().slice(0, 8)
@@ -40,11 +37,9 @@ function describe(tool: string, input: Record<string, unknown>): Pick<Call, 'tar
   const steps = tool === 'act' && Array.isArray(input.actions) ? input.actions.length : 0
   const map: Record<string, [string, string]> = {
     act: [t('app'), t('goal')], get_app_state: [t('app'), input.screenshot ? '트리·스크린샷' : '트리'],
-    browser: [t('engine') || 'apple_events', join('action', 'url')], simulator: [t('device') || '시뮬레이터', join('action', 'target')],
-    webinspector: [t('page') || '웹뷰', t('action')], device: [t('device') || '실기기', t('action')],
-    sensor_replay: [t('app') || t('device'), t('platform')],
+    browser: [t('engine') || 'apple_events', join('action', 'url')], decide: [t('app') || t('page'), t('pick') || '질문'],
   }
-  const [target, detail] = map[tool] ?? [t('app') || t('page'), t('pick') || '질문']
+  const [target, detail] = map[tool] ?? [t('app') || t('page'), t('action')]
   return { target, detail, steps }
 }
 
