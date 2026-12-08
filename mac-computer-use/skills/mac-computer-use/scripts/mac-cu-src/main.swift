@@ -104,6 +104,18 @@ let actionSchema = obj([
     "x": n(), "y": n(), "to_x": n(), "to_y": n(), "capture_id": s(),
 ], req: ["type"])
 
+private let tutorTargetSchema = obj([
+    "element": i("get_app_state number (non-protected apps)"), "identifier": s(), "title": s("Title/description/help, exact then substring"),
+    "role": s("AXButton, AXCheckBox…"), "rect": p("object", "Window-relative fallback {x,y,width,height}"), "window_only": b(),
+])
+private let tutorStepProps: [String: Any] = [
+    "title": s("One imperative line"), "detail": s(), "target_label": s("Control name shown to the user"), "target": tutorTargetSchema,
+    "action_hint": s(e: ["click", "toggle", "type", "select", "menu", "review"]),
+    "expect": obj(["kind": s(e: ["checked", "value_equals", "element_appears", "element_disappears", "window_title_contains", "any_change"]),
+                   "value": p("string", "checked: boolean; value_equals/window_title_contains: string"), "target": tutorTargetSchema], req: ["kind"]),
+    "auto_advance": b("Advance 0.9s after expect is met"),
+]
+
 let tools: [[String: Any]] = [
     toolDef("get_app_state", "Mac accessibility: read approved window, popover and status items before act; honor denial. Use latest AX numbers or top-left screenshot pixels.", [
         "app": s("Name/bundle ID."), "chain": s("Focus ID; reads do not renew."),
@@ -131,6 +143,14 @@ let tools: [[String: Any]] = [
         "app": s(), "page": s(e: engines), "browser": s(), "source": s(e: ["picture", "tree"]),
         "text": s(), "model": s(), "pick": s("Goal instead of questions: element/none/unknown"),
     ]),
+    toolDef("tutor", "Coach the user through steps they perform: pane + click-through spotlight on the target control; never clicks, types or reads secure values. Protected apps allowed (user acts). wait returns when the user advances or the expectation is met.", [
+        "action": s(e: ["start", "update", "status", "wait", "next", "prev", "goto", "focus", "stop"]),
+        "app": s("Name/bundle ID (start)."), "window": s("Window title substring."), "title": s(),
+        "steps": ["type": "array", "items": obj(tutorStepProps.merging(["id": s()]) { a, _ in a }, req: ["title"]), "description": "start: 1-20"],
+        "step": i("1-based: goto, update (default current)."), "step_patch": p("object", "update: partial step, same fields as steps items."),
+        "timeout": n("wait: 1-120s, default 30."), "since_revision": i("wait: return once revision exceeds this."),
+        "persist": b("Keep open after the client disconnects."),
+    ], req: ["action"]),
 ]
 
 let serverInstructions = "Read with get_app_state before act and use only its latest numbers, coordinates and capture_id; honor refusals, check structuredContent.effect, never automate credentials."
@@ -170,6 +190,8 @@ func callTool(_ name: String, _ args: [String: Any]) -> [String: Any] {
             }
             return try browserTool(args)
         case "decide": return try decideTool(args)
+        // Highlight-only: protected surfaces are labelled (protectedSurface), never blocked, and never operated.
+        case "tutor": return try tutorTool(args)
         default: throw ToolError("Unknown tool \(name).")
         }
     } catch let e as ToolError {

@@ -17,7 +17,7 @@ The app remains at `~/Library/Application Support/mac-cu/mac-cu.app`, with its e
 
 `mac-computer-use` 2.0.0 is desktop only. The `simulator`, `device`, `webinspector` and `sensor_replay` MCP tools, the simulator menu bar items and LCD windows, and the `simulator-pilot` Plugin are removed. Uninstall `simulator-pilot@mac-pilot` with the host's Plugin manager and use [Froloth/GestureHub](https://github.com/Froloth/GestureHub) for Xcode Simulator and physical Apple device work (iPhone, iPad, Apple Watch, Apple TV, Vision Pro). Removing the Plugin does not delete simulator devices, runtimes or their data. Host hooks or rules that call `~/.local/bin/sim-pilot` must move to GestureHub's own commands before that binary is removed.
 
-Rerun setup from the 2.0.0 package so the global app is rebuilt with the four desktop tools, then start a fresh agent session and confirm `tools/list` shows `get_app_state`, `act`, `browser` and `decide`.
+Rerun setup from the 2.0.0 or later package so the global app is rebuilt with the desktop tools, then start a fresh agent session and confirm `tools/list` shows `get_app_state`, `act`, `browser` and `decide` (and `tutor` from 2.1.0).
 
 The local MCP app, enabled Plugin, installed skill path and fresh-session tool list are separate. Start a new chat after changing Plugins or MCP registration. Confirm the new installed skill path and `decide` tool's OpenAI description. Key-based Decisions connectivity can be checked with synthetic text; do not send private windows as a connection test.
 

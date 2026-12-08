@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## 2.1.0 — 2026-12-08
+
+mac-computer-use 2.1.0.
+
+- **튜터(`tutor`) 추가:** 다섯 번째 MCP 도구다. 사용자가 직접 조작하도록 단계별로 안내한다. 대상 앱과 창을 앞으로 가져오고, 창 옆에 떠 있는 튜터 창(활성화하지 않는 패널, 340pt)을 열고, 조작할 컨트롤을 클릭이 통과하는 스포트라이트(대상 창만 어둡게, 이중 테두리, 단계 말풍선)로 강조한다.
+- 진행은 혼합 방식이다. 접근성 상태(`checked`, `value_equals`, `element_appears`, `element_disappears`, `window_title_contains`, `any_change`)를 0.35초마다 읽어 완료를 감지하고, 사용자는 `이전`(⌘←), `다시 확인`(⌘R), `건너뛰기`, `다음`/`완료`(⌘→), 접기, `✕`(Esc)로 직접 진행한다. `auto_advance`는 완료 감지 0.9초 뒤 다음 단계로 넘어간다. 에이전트는 `wait`(`since_revision`, 최대 120초)로 사용자의 진행을 기다린다. `wait`는 다른 도구 호출을 막지 않는다.
+- **안전 경계:** `tutor`는 입력 이벤트, 접근성 값 쓰기, 창 올리기(`kAXRaiseAction`) 외의 접근성 동작을 사용하지 않는다. 시스템 설정 같은 보호 화면은 읽기·강조만 허용하고 `protectedSurface`와 `🛡 보호 화면 · 직접 조작`으로 표시한다. `get_app_state`, `act`, `decide`의 보호 화면 차단은 그대로다. 보안 입력 필드와 자격 증명 시트의 값은 읽지 않으며, 그곳의 `value_equals`는 거부한다.
+- 메뉴 막대에 진행 중인 튜터(`튜터 · <앱> · <단계>/<전체>`)와 `튜터 창 앞으로`, `튜터 종료`를 표시한다. MCP 클라이언트 연결이 끊기면 그 세션의 튜터를 닫고(`persist: true` 제외), mac-cu를 종료하면 항상 닫는다.
+- 상태 텍스트 색은 상태 칩 배경에서 WCAG AA 4.5:1 이상을 지킨다. 라이트 모드의 `#007AFF`(4.0:1)와 `#248A3D`(4.4:1)는 텍스트로 쓰면 기준에 못 미치므로 테두리에만 쓰고, 텍스트에는 `#0062CC`, `#1F7A35`를 쓴다. Reduce Motion에서는 깜박임 대신 고정 모서리 괄호를 표시한다.
+- `scripts/check.sh`에 `tutor-model-selfcheck`(상태 기계, 기대 조건, 보안 불변식, 배치 계산, 대비, Tutor 소스 검사)와 `tutor-ui-selfcheck`(화면에 띄우지 않는 패널 검사, 감시기 아래 실행)를 추가했다. `check-mcp-tools.py`는 다섯 도구와 `tutor`의 action·expect 열거값을 확인한다.
+
 ## 2.0.0 — 2026-12-08
 
 mac-computer-use 2.0.0. `simulator-pilot` is removed.

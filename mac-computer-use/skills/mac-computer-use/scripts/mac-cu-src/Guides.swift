@@ -115,7 +115,6 @@ final class AppIconView: NSImageView, NSDraggingSource {
     }
     func draggingSession(_ s: NSDraggingSession, sourceOperationMaskFor c: NSDraggingContext) -> NSDragOperation { .copy }
 }
-final class FirstMouseButton: NSButton { override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true } }
 
 final class AccessibilityGuide: NSObject {
     static let size = NSSize(width: 400, height: 96)

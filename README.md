@@ -27,13 +27,13 @@ Installing the Plugin alone does not register mac-cu MCP. Follow [installation a
 
 | Package | Version | Scope |
 | --- | --- | --- |
-| [Mac Computer Use](mac-computer-use/skills/mac-computer-use/SKILL.md) | 2.0.0 | Mac desktop apps, desktop browsers and opt-in OpenAI decisions |
+| [Mac Computer Use](mac-computer-use/skills/mac-computer-use/SKILL.md) | 2.1.0 | Mac desktop apps, desktop browsers, guided user coaching and opt-in OpenAI decisions |
 
-`mac-computer-use`: Operate Mac desktop apps and desktop browser pages with the mac-cu MCP server: accessibility reads and input (get_app_state, act), browser DOM and JavaScript through apple_events, extension or devtools, and opt-in OpenAI decide/verify. Use for Mac UI tasks without a better API or CLI, or for mac-cu setup and modes. Xcode Simulator and physical Apple device (iPhone, iPad, Apple Watch, Apple TV, Vision Pro) automation lives in Froloth/GestureHub.
+`mac-computer-use`: Operate Mac desktop apps and desktop browser pages with the mac-cu MCP server: accessibility reads and input (get_app_state, act), browser DOM and JavaScript through apple_events, extension or devtools, opt-in OpenAI decide/verify, and guided step-by-step coaching where the user performs each step (tutor). Use for Mac UI tasks without a better API or CLI, for showing the user where a setting or control is, or for mac-cu setup and modes. Xcode Simulator and physical Apple device (iPhone, iPad, Apple Watch, Apple TV, Vision Pro) automation lives in Froloth/GestureHub.
 
-MCP tools: `get_app_state` and `act` (macOS accessibility, background-first input, foreground retry and chains), `browser` (`apple_events` in the user's own browser, `extension` in the user's own Chrome, `devtools` in a separate Chrome profile) and `decide` (OpenAI Decisions; also `verify` on `act` and `browser`). OpenAI Decisions judgments use a Keychain-backed API key. Menu-bar Settings shows the actual synthetic connection-check request, validated response, elapsed time and failures without exposing credentials.
+MCP tools: `get_app_state` and `act` (macOS accessibility, background-first input, foreground retry and chains), `browser` (`apple_events` in the user's own browser, `extension` in the user's own Chrome, `devtools` in a separate Chrome profile) `decide` (OpenAI Decisions; also `verify` on `act` and `browser`) and `tutor` (a floating Tutor Pane and a click-through spotlight that guide the user through steps they perform themselves; it never clicks or types). OpenAI Decisions judgments use a Keychain-backed API key. Menu-bar Settings shows the actual synthetic connection-check request, validated response, elapsed time and failures without exposing credentials.
 
-OS security, System Settings, password and approval surfaces, focused secure text fields and credential sheets are refused before input. Remote approval through the kc-secret broker is available only to an Apple-signed mac-cu build.
+OS security, System Settings, password and approval surfaces, focused secure text fields and credential sheets are refused before input. `tutor` may highlight a protected surface such as System Settings so the user can act there; it reads only roles, labels and frames there and never reads secure field or credential sheet values. Remote approval through the kc-secret broker is available only to an Apple-signed mac-cu build.
 
 ## Development and release
 

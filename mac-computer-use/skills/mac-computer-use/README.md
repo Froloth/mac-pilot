@@ -14,7 +14,12 @@ separate Chrome through the Chrome DevTools Protocol. No other app is needed.
 Optionally, `decide` and the `verify` field of `act` and `browser` ask OpenAI Decisions about a window,
 page or text. They send that evidence to OpenAI, so they run only when the user allows it.
 
-Version 2.0.0 is desktop only. Xcode Simulator and physical Apple devices (iPhone, iPad, Apple Watch,
+When you want to do a task yourself, `tutor` (version 2.1.0) shows you where to click. It brings the app
+forward, opens a small floating Tutor Pane next to the window and highlights the control with a spotlight
+that clicks pass through. Each step advances when mac-cu sees the change, or when you press 다음. It never
+clicks or types for you, and it works on System Settings too.
+
+Since version 2.0.0, this package is desktop only. Xcode Simulator and physical Apple devices (iPhone, iPad, Apple Watch,
 Apple TV, Vision Pro) are handled by [Froloth/GestureHub](https://github.com/Froloth/GestureHub); the
 former `simulator`, `device`, `webinspector` and `sensor_replay` tools are removed.
 

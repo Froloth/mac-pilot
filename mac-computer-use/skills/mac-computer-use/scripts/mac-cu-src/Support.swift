@@ -63,6 +63,8 @@ func makeLabel(_ text: String = "", size: CGFloat = 12, weight: NSFont.Weight = 
     return f
 }
 
+/// Works on the first click even while its non-activating panel is not key (permission guide, Tutor Pane).
+final class FirstMouseButton: NSButton { override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true } }
 func makeMenuItem(_ title: String, action: Selector? = nil, target: AnyObject? = nil, key: String = "",
                   rep: Any? = nil, state: NSControl.StateValue = .off, enabled: Bool = true) -> NSMenuItem {
     let item = NSMenuItem(title: title, action: action, keyEquivalent: key)

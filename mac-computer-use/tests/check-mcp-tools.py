@@ -21,7 +21,9 @@ sys.path[:0] = [str(tests), str(scripts)]
 from native_build import run_swift, sources
 from native_check_support import check_routes, isolated_main, run_owned
 
-EXPECTED = ['get_app_state', 'act', 'browser', 'decide']
+EXPECTED = ['get_app_state', 'act', 'browser', 'decide', 'tutor']
+TUTOR_ACTIONS = ['start', 'update', 'status', 'wait', 'next', 'prev', 'goto', 'focus', 'stop']
+TUTOR_EXPECT_KINDS = ['checked', 'value_equals', 'element_appears', 'element_disappears', 'window_title_contains', 'any_change']
 PROBE = r'''
 for request: [String: Any] in [["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": "2025-06-18"]],
                                ["jsonrpc": "2.0", "id": 2, "method": "tools/list"]] {
@@ -70,8 +72,19 @@ def main():
     names = [tool['name'] for tool in replies[2]['result']['tools']]
     if names != EXPECTED:
         sys.exit(f'tools/list returned {names}, expected {EXPECTED}.')
+    tutor = next(t for t in replies[2]['result']['tools'] if t['name'] == 'tutor')
+    props = tutor['inputSchema']['properties']
+    if tutor['inputSchema'].get('required') != ['action'] or props['action'].get('enum') != TUTOR_ACTIONS:
+        sys.exit(f'tutor action schema changed: {props["action"]}')
+    step = props['steps']['items']
+    if step.get('required') != ['title'] or step['properties']['expect']['properties']['kind'].get('enum') != TUTOR_EXPECT_KINDS:
+        sys.exit(f'tutor step schema changed: {step}')
+    if set(props) != {'action', 'app', 'window', 'title', 'steps', 'step', 'step_patch', 'timeout', 'since_revision', 'persist'}:
+        sys.exit(f'tutor parameters changed: {sorted(props)}')
+    size = len(json.dumps(replies[2]['result']['tools'], separators=(',', ':'), ensure_ascii=False))
     print(f'PASS MCP initialize: serverInfo {json.dumps(info, sort_keys=True)}')
-    print(f'PASS MCP tools/list: {json.dumps(names)}')
+    print(f'PASS MCP tools/list: {json.dumps(names)} ({size} schema chars)')
+    print(f'PASS tutor schema: actions {json.dumps(TUTOR_ACTIONS)}, expect kinds {json.dumps(TUTOR_EXPECT_KINDS)}')
     shutil.rmtree(out)
 
 

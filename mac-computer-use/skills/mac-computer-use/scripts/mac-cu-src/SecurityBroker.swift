@@ -28,10 +28,16 @@ private func targetKey(_ value: String) -> String {
     value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 }
 
-func checkProtectedTarget(name: String, bundleID: String?) throws {
-    if [name, bundleID].compactMap({ $0 }).map(targetKey).contains(where: { key in
+/// True for OS security, system settings and approval surfaces by name or bundle ID. `checkProtectedTarget`
+/// hard-blocks these for get_app_state/act/decide; `tutor` only labels them (read-only, highlight-only).
+func isProtectedTarget(name: String, bundleID: String?) -> Bool {
+    [name, bundleID].compactMap({ $0 }).map(targetKey).contains(where: { key in
         protectedTargets.contains(key) || protectedBundlePrefixes.contains(where: key.hasPrefix)
-    }) {
+    })
+}
+
+func checkProtectedTarget(name: String, bundleID: String?) throws {
+    if isProtectedTarget(name: name, bundleID: bundleID) {
         throw ToolError("OS security, system settings, and approval surfaces are strictly local-only and cannot be automated by mac-cu.")
     }
 }

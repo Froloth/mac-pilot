@@ -5,7 +5,7 @@ let supportFolder = savedAllowList.deletingLastPathComponent()
 let daemonSocket = supportFolder.appendingPathComponent("daemon.sock")
 let daemonBundle = supportFolder.appendingPathComponent("mac-cu.app")
 let daemonBundleID = "com.kakao.mac-cu"
-let toolNames = ["act": "앱 조작", "get_app_state": "창 읽기", "browser": "브라우저", "decide": "판단"]
+let toolNames = ["act": "앱 조작", "get_app_state": "창 읽기", "browser": "브라우저", "decide": "판단", "tutor": "튜터"]
 
 func isNewer(_ a: String, than b: String) -> Bool {
     let parts = { (s: String) in s.split(separator: ".").map { Int($0) ?? 0 } }
@@ -35,13 +35,18 @@ final class AgentSession: AppApprovalSession {
     private var disconnected = false, requestID = "", cancelledIDs: Set<String> = []
 
     init(fd: Int32) { self.fd = fd }
-    func write(_ message: [String: Any]) { _ = writeLine(fd, message) }
+    private let writeLock = NSLock()
+    /// tutor wait replies come from another queue than handleQueue; keep JSON lines whole.
+    func write(_ message: [String: Any]) { writeLock.withLock { _ = writeLine(fd, message) } }
     func beginRequest(_ id: Any?) { lock.withLock { requestID = id.map { String(reflecting: $0) } ?? "" } }
     func cancelRequest(_ id: Any) { lock.withLock { _ = cancelledIDs.insert(String(reflecting: id)) } }
     func endRequest() { lock.withLock { cancelledIDs.remove(requestID); requestID = "" } }
     func disconnect() { lock.withLock { disconnected = true } }
     var requestCancelled: Bool { lock.withLock { disconnected || cancelledIDs.contains(requestID) } }
     var activityRequestID: String { lock.withLock { requestID } }
+    /// Cancellation of one request served off handleQueue (tutor wait).
+    func isCancelled(_ id: Any) -> Bool { lock.withLock { disconnected || cancelledIDs.contains(String(reflecting: id)) } }
+    func forget(_ id: Any) { lock.withLock { _ = cancelledIDs.remove(String(reflecting: id)) } }
 }
 
 let connectionsLock = NSLock()
@@ -49,6 +54,7 @@ var connections: [AgentSession] = [], currentSession: AgentSession?, menuBar: Me
 let handleQueue = DispatchQueue(label: "mac-cu.handle", autoreleaseFrequency: .workItem)
 
 func quitDaemon() -> Never {
+    TutorRuntime.shared.stopAll()
     if Bundle.main.bundleIdentifier == daemonBundleID { unlink(daemonSocket.path) }
     exit(0)
 }
@@ -99,6 +105,19 @@ func serve(_ fd: Int32, host: String?) {
             if msg.str("method") == "notifications/cancelled" {
                 if let id = msg.dict("params")?["requestId"] { conn.cancelRequest(id) }; return true
             }
+            // tutor wait blocks up to 120 s on the user; serve it beside handleQueue so other calls keep running.
+            if msg.str("method") == "tools/call", let id = msg["id"], let params = msg.dict("params"), params.str("name") == "tutor",
+               let args = params.dict("arguments"), args.str("action") == "wait" {
+                DispatchQueue.global(qos: .userInitiated).async {
+                    defer { conn.forget(id) }
+                    let result: [String: Any]
+                    do { result = try TutorRuntime.shared.tool(args, session: conn, isCancelled: { conn.isCancelled(id) }) }
+                    catch let e as ToolError { result = textResult(e.message, isError: true) }
+                    catch { result = textResult("\(error)", isError: true) }
+                    conn.write(["jsonrpc": "2.0", "id": id, "result": result])
+                }
+                return true
+            }
             handleQueue.async {
                 currentSession = conn; conn.beginRequest(msg["id"]); defer { conn.endRequest(); currentSession = nil }
                 let params = msg.dict("params") ?? [:]
@@ -116,6 +135,7 @@ func serve(_ fd: Int32, host: String?) {
         return true
     }
     conn.disconnect()
+    TutorRuntime.shared.stopIfOwned(by: conn)
     handleQueue.async {
         conn.remoteLeases.removeAll()
         releaseDesktopFocus(owner: conn); desktopForgetAttempts(conn)
@@ -204,6 +224,12 @@ final class MenuBar: NSObject, NSMenuDelegate, NSApplicationDelegate, NSMenuItem
             let elapsed = String(format: "경과 %.1f초", Date().timeIntervalSince(cur.started))
             return [agent, toolNames[cur.tool] ?? cur.tool, cur.target, elapsed].filter { !$0.isEmpty }.joined(separator: " · ")
         })
+        if let tutor = TutorRuntime.shared.menuStatus {
+            menu.addItem(.separator())
+            addLabels(menu, [tutor])
+            add(menu, "튜터 창 앞으로") { TutorRuntime.shared.bringFront() }
+            add(menu, "튜터 종료") { TutorRuntime.shared.stop(event: "user_close") }
+        }
         menu.addItem(.separator())
         for p in [Permission.accessibility, .screenRecording] {
             let ok = p.isGranted, name = p == .accessibility ? "손쉬운 사용" : "화면 기록"

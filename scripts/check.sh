@@ -1,6 +1,6 @@
 #!/bin/bash
 # Repository check for the desktop-only mac-computer-use package: distribution, native build routing,
-# a headless MCP tools/list probe, security/browser/decide self-checks and the bounded status item check.
+# a headless MCP tools/list probe, security/browser/decide/tutor self-checks and the bounded status item check.
 # Scratch output stays under TMPDIR (default /Volumes/eyedisk/tmp). Nothing here contacts the installed
 # mac-cu daemon or its daemon.sock; HOME is redirected for every compiled check.
 set -euo pipefail
@@ -17,7 +17,7 @@ trap 'rm -rf "$out"' EXIT
 mkdir -p "$out/home"
 isolated() { CFFIXED_USER_HOME="$out/home" HOME="$out/home" "$@"; }
 
-# Full mac-cu compile plus in-process initialize and tools/list: exactly the four desktop tools.
+# Full mac-cu compile plus in-process initialize and tools/list: exactly the five desktop tools.
 python3 -B "$tests/check-mcp-tools.py" --output-parent "$out"
 
 # main.swift without its command-line dispatch, for self-checks that link production definitions.
@@ -30,6 +30,13 @@ swiftc -parse-as-library "$src/Browser.swift" "$src/Support.swift" "$tests/brows
 isolated "$out/browser-safety"
 swiftc -parse-as-library "$src/AppMatching.swift" "$tests/app-matching-selfcheck.swift" -o "$out/app-matching"
 isolated "$out/app-matching"
+# mac-tutor: pure model/layout/security rules headlessly (plus a source scan of the Tutor files), then the pane and
+# spotlight panels offscreen under the bounded watchdog. Neither links the runtime, so no AX read or target app is involved.
+swiftc -parse-as-library "$src/TutorModel.swift" "$src/TutorLayout.swift" "$src/SecurityBroker.swift" "$tests/tutor-model-selfcheck.swift" -o "$out/tutor-model"
+isolated "$out/tutor-model" "$src"
+swiftc -parse-as-library "$src/TutorModel.swift" "$src/TutorLayout.swift" "$src/TutorOverlay.swift" "$src/Support.swift" "$src/SecurityBroker.swift" \
+    "$tests/native-selfcheck-entry.swift" "$tests/tutor-ui-selfcheck.swift" -o "$out/tutor-ui"
+isolated python3 "$tests/native_check_support.py" --selfcheck "$out/tutor-ui" --timeout 30
 swiftc "$src/DecisionService.swift" "$tests/decision-service-selfcheck.swift" -o "$out/decision-service"
 isolated "$out/decision-service"
 swiftc -parse-as-library "$src/DecisionService.swift" "$src/DecisionSettingsWindow.swift" "$tests/native-selfcheck-entry.swift" "$tests/decision-settings-selfcheck.swift" -o "$out/decision-settings"
