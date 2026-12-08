@@ -1,4 +1,4 @@
 interface:
   display_name: "Mac Computer Use"
-  short_description: "Operate Mac apps, browsers, web views, iPhone, iPad and Apple Watch"
+  short_description: "Operate Mac apps and desktop browsers"
   default_prompt: "Use $mac-computer-use to read and operate Calculator on my Mac."

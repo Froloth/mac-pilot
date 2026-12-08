@@ -197,3 +197,18 @@ func runPermissionGuide(_ permission: Permission, app: URL?, iconApp: URL?) -> N
     withExtendedLifetime(AccessibilityGuide(permission, app: app, iconApp: iconApp ?? app)) { NSApplication.shared.run() }
     exit(0)
 }
+
+/// Scale a capture to `size` points and encode it as JPEG, drawing element guides when given.
+func jpegBase64(_ cgImage: CGImage, size: CGSize, guides: [GuideBox]? = nil) throws -> String {
+    guard let ctx = CGContext(data: nil, width: Int(size.width), height: Int(size.height), bitsPerComponent: 8, bytesPerRow: 0,
+                              space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else {
+        throw ToolError("The screenshot could not be made smaller.")
+    }
+    ctx.interpolationQuality = .high; ctx.draw(cgImage, in: CGRect(origin: .zero, size: size))
+    guard let scaled = ctx.makeImage(),
+          let jpeg = NSBitmapImageRep(cgImage: guides.map { drawGuides(on: scaled, boxes: $0) } ?? scaled)
+              .representation(using: .jpeg, properties: [.compressionFactor: guides == nil ? 0.7 : 0.8]) else {
+        throw ToolError("The screenshot could not be made smaller.")
+    }
+    return jpeg.base64EncodedString()
+}

@@ -78,34 +78,37 @@ try:
     assert choose([FIRST, SECOND], app=False)[0] == FIRST, "nothing to follow: first identity (earlier behavior)"
     assert choose([SECOND, FIRST], app=False)[0] == SECOND, "nothing to follow: list order decides"
 
-    # Helper build failure returns False and prints stderr instead of raising CalledProcessError.
-    with tempfile.TemporaryDirectory(prefix="mac-cu-helper-fail-") as folder:
+    # A mac-cu compile failure returns False and prints stderr instead of raising, before any signing.
+    with tempfile.TemporaryDirectory(prefix="mac-cu-build-fail-") as folder:
         temp_bundle = Path(folder) / "mac-cu.app"
-        old_bundle, old_icon, old_view, old_run_swift = (
-            setup.BUNDLE, setup.build_app_icon, setup.build_view_capture_resources, setup.run_swift
-        )
+        old_bundle, old_icon, old_run_swift = setup.BUNDLE, setup.build_app_icon, setup.run_swift
         try:
             setup.BUNDLE = temp_bundle
             setup.build_app_icon = lambda _resources: True
-            setup.build_view_capture_resources = lambda _dest: {}
-            setup.run_swift = lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, "", "")
+            compiled = []
 
-            def fail_helper(command, **kwargs):
-                if command[0] == "security":
-                    return subprocess.CompletedProcess(command, 0, "0 valid identities found\n", "")
-                if command[0] == "swiftc":
-                    return subprocess.CompletedProcess(command, 1, "", "helper compile error: bad symbol\n")
-                raise AssertionError(f"unexpected command after helper failure: {command}")
+            def fail_compile(command, **_kw):
+                compiled.append(command)
+                return subprocess.CompletedProcess(command, 1, "", "mac-cu compile error: bad symbol\n")
 
-            setup.subprocess.run = fail_helper
+            def no_signing(command, **kwargs):
+                raise AssertionError(f"unexpected command after compile failure: {command}")
+
+            setup.run_swift = fail_compile
+            setup.subprocess.run = no_signing
             err = io.StringIO()
             with contextlib.redirect_stderr(err):
                 ok = setup.build_app()
-            assert ok is False and "helper compile error: bad symbol" in err.getvalue(), (ok, err.getvalue())
+            assert ok is False and "mac-cu compile error: bad symbol" in err.getvalue(), (ok, err.getvalue())
+            assert len(compiled) == 1 and compiled[0][0] == "swiftc", compiled
+            sources = [Path(a).name for a in compiled[0] if str(a).endswith(".swift")]
+            assert "main.swift" in sources and not [n for n in sources if n.startswith(("Simulator", "Physical", "WebInspector"))], sources
+            built = Path(folder) / "mac-cu.app.new/Contents"
+            assert (built / "MacOS").is_dir() and (built / "Resources").is_dir() and not (built / "Helpers").exists(), \
+                sorted(p.name for p in built.iterdir())
         finally:
             setup.BUNDLE = old_bundle
             setup.build_app_icon = old_icon
-            setup.build_view_capture_resources = old_view
             setup.run_swift = old_run_swift
 finally:
     setup.subprocess.run = original

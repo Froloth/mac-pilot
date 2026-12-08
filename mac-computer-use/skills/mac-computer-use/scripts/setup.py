@@ -2,7 +2,7 @@
 """Build and sign mac-cu.app, register mac-cu with Claude Code / Codex, and check permissions."""
 import argparse, json, os, platform, plistlib, re, shutil, subprocess, sys
 from pathlib import Path
-from native_build import build_view_capture_resources, run_swift
+from native_build import run_swift, sources
 
 NAME, LEGACY_NAME, HERE = "mac-cu", "codex-cu", Path(__file__).resolve().parent
 SUPPORT, SETTINGS = Path.home() / "Library/Application Support", Path.home() / ".claude/settings.json"
@@ -81,23 +81,18 @@ def build_app() -> bool:
     tmp = BUNDLE.with_name(BUNDLE.name + ".new")
     shutil.rmtree(tmp, ignore_errors=True)
     contents, resources = tmp / "Contents", tmp / "Contents/Resources"
-    for sub in ("MacOS", "Resources", "Helpers"): (contents / sub).mkdir(parents=True)
+    for sub in ("MacOS", "Resources"): (contents / sub).mkdir(parents=True)
     version = json.loads((HERE.parents[2] / ".claude-plugin/plugin.json").read_text())["version"]
     (contents / "Info.plist").write_text(INFO_PLIST.format(version=version))
     if not build_app_icon(resources): return False
     if (allow := HERE.parent / "always-allow.txt").exists(): shutil.copy(allow, resources)
-    build_view_capture_resources(resources / "view-capture")
-    sources = sorted((HERE / "mac-cu-src").glob("*.swift"))
-    if not _ok(run_swift(["swiftc", "-O", *map(str, sources), "-o", str(contents / "MacOS/mac-cu")], capture_output=True, text=True)):
+    if not _ok(run_swift(["swiftc", "-O", *map(str, sources(HERE / "mac-cu-src")), "-o", str(contents / "MacOS/mac-cu")],
+                         capture_output=True, text=True)):
         return False
-    identity, replay, helper = signing_identity(), HERE.parent / "sensor-replay", contents / "Helpers/macpilot-sensor-replay"
-    helper_srcs = [replay / "Sources/MacPilotSensorReplay/SensorReplay.swift", HERE / "mac-cu-src/SimulatorPreparation.swift",
-                   replay / "Tools/SensorReplayStage.swift", replay / "Tools/main.swift"]
-    if not build(helper_srcs, helper): return False
+    identity = signing_identity()
     codesign = lambda signer, *extra: _run(["codesign", "--force", "--sign", signer, *extra])
     for signer in ((identity, "-") if identity != "-" else ("-",)):
-        signed = codesign(signer, str(helper))
-        if signed.returncode == 0: signed = codesign(signer, "--identifier", BUNDLE_ID, str(tmp))
+        signed = codesign(signer, "--identifier", BUNDLE_ID, str(tmp))
         if signed.returncode == 0: identity = signer; break
         if signer != "-": print(f"Could not sign with the Apple Development identity ({signed.stderr.strip()}); signing ad-hoc.")
     if not _ok(signed): return False

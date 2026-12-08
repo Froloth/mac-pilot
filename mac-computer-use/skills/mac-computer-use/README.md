@@ -11,12 +11,12 @@ JavaScript in a tab: in your own browser through Apple Events, in your own Chrom
 Chrome extension (as Claude in Chrome does: your logins, real clicks and keys, network requests), or in a
 separate Chrome through the Chrome DevTools Protocol. No other app is needed.
 
-It also reads the screen of a booted iOS Simulator as an accessibility tree (role, label, id, value,
-center), waits for an element and taps it by its label or id, and taps, swipes and types (Xcode 27 or
-later) with HID events: Korean too, as two-set keys or by paste. No other tool (AXe, idb) is needed.
+Optionally, `decide` and the `verify` field of `act` and `browser` ask OpenAI Decisions about a window,
+page or text. They send that evidence to OpenAI, so they run only when the user allows it.
 
-It inspects WKWebView and Safari pages of booted simulators and USB iPhones through their Web Inspector,
-without Safari: JavaScript, console, network (with the cache source), cookies and a picture of the page.
+Version 2.0.0 is desktop only. Xcode Simulator and physical Apple devices (iPhone, iPad, Apple Watch,
+Apple TV, Vision Pro) are handled by [Froloth/GestureHub](https://github.com/Froloth/GestureHub); the
+former `simulator`, `device`, `webinspector` and `sensor_replay` tools are removed.
 
 This folder started as a copy of
 [BrickleRex/codex-computer-use-skill](https://github.com/BrickleRex/codex-computer-use-skill)
@@ -86,7 +86,7 @@ plugin.
 ## What's inside
 
 - `SKILL.md`: the instructions the agent follows
-- `scripts/mac-cu-src/`: the MCP server (tools `get_app_state`, `act`, `browser`, `simulator`, `webinspector`, `device`, `sensor_replay` and `decide`), and the
+- `scripts/mac-cu-src/`: the MCP server (tools `get_app_state`, `act`, `browser` and `decide`), and the
   native messaging host of the Chrome extension (the same program; it answers only mac-cu itself, and the
   extension runs only the protocol commands the browser tool needs)
 - `chrome-extension/`: the mac-cu Chrome extension (the browser tool with `"engine": "extension"`)
@@ -98,6 +98,5 @@ plugin.
 
 MIT
 
-The simulator LCD window uses an opaque device body without a title bar. Drag its device/status capsule to move it; its menu provides focus mode, size, minimize and close. Home, rotation, folding and capture sit below the LCD, with auxiliary controls at the side. See [device window controls](references/device-window.md).
 
 The menu bar Settings connection check displays the actual synthetic request body and validated response, including elapsed time and failures. It uses saved settings and excludes API keys and authentication headers from its read-only reports.

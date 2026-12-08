@@ -7,7 +7,7 @@ export type Call = {
   id: string
   /** The tool's name without `mcp__mac-cu__`. */
   tool: string
-  /** The app, browser engine, simulator or page it worked on. */
+  /** The app, browser engine or page it worked on. */
   target: string
   /** The goal of an act, else what the call did. */
   detail: string

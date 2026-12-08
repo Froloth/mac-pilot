@@ -66,7 +66,6 @@ private func expectError(_ fragment: String, _ run: () throws -> Void) {
         checkFocusedSecureFields()
         checkCredentialSheets()
         checkCredentialSheetInput()
-        checkPhysicalApprovalTargets()
         try checkAuthorizationReply()
         try checkBrokerFailures()
         try checkConsumptionWire()
@@ -223,20 +222,6 @@ private func expectError(_ fragment: String, _ run: () throws -> Void) {
         }
         expectError("Unknown key") { _ = try run(["type": "press_key", "key": "invalid-key"], session: session, readAX: mock(focus: -21)) }
         print("PASS click, perform, set_value and keyboard refuse credential sheets before dispatch; ordinary sheet keys pass the guard")
-    }
-
-    static func checkPhysicalApprovalTargets() {
-        let session = AgentSession(fd: -1)
-        let device = UUID()
-        session.physicalTestAllowed = device
-        currentSession = session
-        defer { currentSession = nil }
-        for id in ["dev.oozoofrog.kcsecretios", "Dev.Oozoofrog.KCSecretWatch", "COM.OOZOOFROG.IOS"] {
-            expectError("strictly local-only and cannot be automated by device XCTest") {
-                _ = try physicalAgentDeviceTool(["action": "xctestStart", "device": device.uuidString, "app": id])
-            }
-        }
-        print("PASS device xctestStart rejects all three approval app IDs before physical device access")
     }
 
     static func checkAuthorizationReply() throws {

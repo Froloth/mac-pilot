@@ -104,16 +104,6 @@ let actionSchema = obj([
     "x": n(), "y": n(), "to_x": n(), "to_y": n(), "capture_id": s(),
 ], req: ["type"])
 
-private let gestureFrames: [String: Any] = [
-    "type": "array", "minItems": 2, "maxItems": 1201,
-    "description": "gesture: increasing seconds; omitted fingers stay down, lift all at end",
-    "items": obj(["time": ["type": "number", "minimum": 0, "maximum": 10],
-                  "touches": ["type": "array", "maxItems": 3, "items": obj([
-                      "id": ["type": "integer", "minimum": 1, "maximum": 3],
-                      "phase": s(e: ["down", "move", "up"]), "x": n(), "y": n(),
-                  ], req: ["id", "phase", "x", "y"])]], req: ["time", "touches"]),
-]
-
 let tools: [[String: Any]] = [
     toolDef("get_app_state", "Mac accessibility: read approved window, popover and status items before act; honor denial. Use latest AX numbers or top-left screenshot pixels.", [
         "app": s("Name/bundle ID."), "chain": s("Focus ID; reads do not renew."),
@@ -135,38 +125,6 @@ let tools: [[String: Any]] = [
         "filter": s("network URL substring"), "limit": i(),
         "request_id": s("network ID"), "verify": p("object", "Navigation/input: as act.verify."),
         "read": b("click/fill/key/navigate/select_tab: include page delta."), "tree": treeP,
-    ], req: ["action"]),
-    toolDef("device", "Physical iPhone/iPad/Watch XCTest: list UUID → allow per connection → xctestStart → poll xctestStatus until ready → operate → xctestStop. Passcode-locked: input refused, screenshots allowed; user unlocks, mac-cu never enters passcodes.", [
-        "action": s(e: ["list", "allow", "release", "screenshot", "tap", "swipe", "key", "type", "button"] + PhysicalXCTestSession.actions.sorted()),
-        "app": s("xctestStart: bundle ID or transport only."),
-        "target": s(), "label": s("Exact label or target ID, not both"),
-        "device": s("UUID required except list/release."),
-        "x": n(), "y": n(), "to_x": n(), "to_y": n(), "seconds": n(), "text": s(), "key": s(),
-        "button": s(e: ["home", "lock", "side", "volumeUp", "volumeDown"]),
-    ], req: ["action"]),
-    toolDef("simulator", "iOS Simulator HID/AX: list → describe → input in screen points. Honor ownership notices; verify pending hinge/rotate via hinge or screenshot.", [
-        "action": s(e: ["list", "screenshot", "describe", "wait", "tap", "swipe", "gesture", "type", "key", "button", "paste", "hinge", "rotate", "views", "press", "crown", "window"]),
-        "frames": gestureFrames, "text": s("paste may require Allow Paste."), "button": s(e: ["home", "lock", "side", "siri"]),
-        "amount": n("crown: +down."), "app": s("views: bundle ID (legacy unavailable; use LCD 3D 뷰 검사)."),
-        "close": b(), "degrees": n("hinge: 0–180."), "state": s(e: ["closed", "open"]),
-        "orientation": s(e: ["portrait", "landscape-left", "landscape-right", "upside-down"]),
-        "device": s("Booted name/UDID."), "query": s(),
-        "target": s("wait/tap/press: label, ID or value."), "timeout": n("wait 10s, targeted tap 5s, max 60s."),
-        "x": n(), "y": n(), "to_x": n(), "to_y": n(), "seconds": n(),
-        "key": s(), "guides": guidesP, "tree": treeP,
-        "describe": b("tap/swipe/type/press/button/key: include AX delta (~250ms after input)."),
-    ], req: ["action"]),
-    toolDef("sensor_replay", "Sensor replay: allow physical UUID first, stage v1 JSON in MacPilotSensorReplay app. App controls playback.", [
-        "platform": s(e: ["device", "simulator"]), "device": s(),
-        "app": s(), "fixture": s("Absolute path."),
-    ], req: ["platform", "device", "app", "fixture"]),
-    toolDef("webinspector", "WKWebView/Safari Web Inspector, Simulator/USB: list → select page → inspect. Redacts token headers and URL tokens; cookie values opt-in.", [
-        "action": s(e: ["list", "eval", "navigate", "reload", "screenshot", "console", "network", "cookies", "watch", "send"]),
-        "page": s("List ref or partial title/URL."), "device": s(), "app": s(), "code": s(), "await": b(),
-        "url": s(), "reload": b(), "seconds": n("Collect 5s, max 60."), "no_cache": b(),
-        "headers": b(), "bodies": b("network: 500 chars, may expose personal data."),
-        "name": s(), "values": b(), "domain": s(), "method": s(),
-        "params": p("object"), "timeout": n("Protocol seconds, default 15."),
     ], req: ["action"]),
     toolDef("decide", "OpenAI Decisions sends app/page/text evidence to OpenAI. Inspect uncalibrated answers before acting.", [
         "questions": p("object", "By ID: {type,instructions,choices?:[{value,description}],levels?:[{label,description}]}; type predicate/choice/score."),
@@ -198,13 +156,6 @@ func noScreenshot(_ other: String) -> String { requestScreenRecording() ? other 
 
 func callTool(_ name: String, _ args: [String: Any]) -> [String: Any] {
     do {
-        switch name {
-        case "sensor_replay": return try stageSensorReplay(args)
-        case "device": return try physicalAgentDeviceTool(args)
-        case "simulator": return try simulatorTool(args)
-        case "webinspector": return try webInspectorTool(args)
-        default: break
-        }
         if ["get_app_state", "act", "decide"].contains(name), let target = args.str("app") {
             try checkProtectedTarget(name: target, bundleID: nil)
         }

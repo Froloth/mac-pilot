@@ -2,14 +2,19 @@
 
 ## Unreleased
 
+## 2.0.0 — 2026-12-08
+
+mac-computer-use 2.0.0. `simulator-pilot` is removed.
+
+- **역할 분리(호환성 깨짐):** `mac-computer-use`는 Mac 데스크톱 앱, 데스크톱 브라우저(`apple_events`, `extension`, `devtools`)와 선택적 OpenAI `decide`/`verify`만 다룬다. Xcode 시뮬레이터와 실물 Apple 기기(iPhone, iPad, Apple Watch, Apple TV, Vision Pro) 자동화는 `Froloth/GestureHub`로 옮겼다.
+- MCP 도구는 `get_app_state`, `act`, `browser`, `decide` 네 개다. `simulator`, `device`, `webinspector`, `sensor_replay` 도구와 그 레퍼런스 문서를 제거했다.
+- `simulator-pilot` Plugin과 두 마켓플레이스 항목을 제거했다. 호스트에서 `simulator-pilot@mac-pilot`을 제거하고, `~/.local/bin/sim-pilot`을 호출하는 훅과 규칙은 GestureHub 명령으로 옮겨야 한다.
+- mac-cu 메뉴 막대에서 시뮬레이터 실행·관리·동시 실행 제한·LCD 메뉴와 창을 제거했다. 상태 막대 항목은 버전, 설정, 연결된 세션과 현재 작업, 권한, 모드, 업데이트 안내, 종료를 보여 준다.
+- `setup.py`는 view-capture 리소스와 센서 재생 도우미를 더 이상 빌드하지 않는다. 번들 ID, Chrome 네이티브 호스트, 서명 신원, 아이콘, 포커스 오버레이, `--permissions`·`--uninstall` 동작은 그대로다. 2.0.0 패키지에서 setup을 다시 실행하고 새 세션을 시작해야 한다.
+- `scripts/check.sh`는 mac-cu를 컴파일하고 데몬 소켓 없이 `tools/list`가 네 도구만 반환하는지 확인한다. 보안 브로커, 브라우저 안전, Decisions, setup, 상태 막대 검사를 함께 실행한다.
 - 데스크톱·브라우저 안전 가드를 보강했다. 보호 대상 앱은 하드 차단하고, `AXSecureTextField`와 자격 증명 시트에는 입력을 보내지 않는다. 브라우저 `click`은 다른 요소가 가린 요소를 전송 전에 거부한다.
 - Chrome 확장에 `storage` 권한을 추가했다. 확장 프로필 ID를 저장하는 데만 쓴다. 확장을 다시 불러와 권한을 승인해야 한다.
-- 실물 iPhone `device tap`·`swipe`가 입력을 보낸 뒤 응답하지 않던 문제를 고쳤다. 1.8.0부터 CoreDevice 완료 확인 블록을 non-escaping으로 넘겨 mac-cu 데몬이 `SIGTRAP`으로 종료됐다. 이제 탭이 1초 안에 반환된다.
 - mac-cu MCP 클라이언트는 데몬이 호출 도중 종료되면 대기 중인 요청마다 오류를 반환한다. 이전에는 호출이 끝나지 않았다.
-- 실물 기기 XCTest의 1.8.0 회귀 두 가지를 고쳤다. `xctestStatus`가 `xcodebuild` 실행 중에 데몬을 종료시켰고, 러너가 세션 환경 변수를 받지 못해 ready에 도달하지 못했다.
-- 같은 네트워크에 페어링된 iPhone·iPad에서도 XCTest를 쓸 수 있다. 워치와 같은 CoreDevice 파일 교환을 사용한다. 기존 등록을 쓰려면 `prepare.py --platform iOS`를 다시 실행해야 한다.
-- 책상에 눕힌 iPhone(`faceUp`/`faceDown`)은 마지막으로 세운 방향 기준으로 스크린샷과 입력을 허용한다.
-- MacPilot Runner가 Xcode 27.2에서 컴파일되도록 고쳤다.
 
 ## 1.9.0 — 2026-12-03
 
@@ -95,7 +100,7 @@ mac-computer-use 1.32.0, simulator-pilot 1.9.0.
 
 ## 1.1.0 — 2026-11-15
 
-- 실기기 iPhone용 `device` 도구를 추가했다. `list`로 기기를 찾아 식별자로 한 대만 허용하고, 스크린샷과 탭·스와이프·키·텍스트 입력·버튼(홈·잠금·음량)을 CoreDevice HID로 보낸다. Mac의 커서·키보드·앞 앱은 바뀌지 않는다. 암호가 필요한 잠금 상태와 가로 방향에서는 입력을 거절하고, `type`은 한 번에 200자까지다. `view`는 Xcode Device Hub를 그 기기 페이지로 열며, 화면은 사용자가 View Screen을 눌러야 시작된다. mac-cu 자체의 실기기 화면 창은 없다. 결과의 "connection drained"는 기기가 처리했다는 보장이 아니므로 스크린샷으로 확인한다. `key`·`type`은 US 배열 키 코드를 보내므로 기기의 하드웨어 키보드 배열이 다르면 다른 글자가 들어간다. iPhone 14 Pro(iOS 27.2) USB 연결에서 홈·음량 버튼, 탭, 스와이프, 폴더 탭, 숫자 입력·삭제, 스크린샷, `view`와 Mac 비간섭을 확인했다. 연결 방식별 확인 상태는 [physical-device.md](mac-computer-use/skills/mac-computer-use/references/physical-device.md)에 있다.
+- 실기기 iPhone용 `device` 도구를 추가했다. `list`로 기기를 찾아 식별자로 한 대만 허용하고, 스크린샷과 탭·스와이프·키·텍스트 입력·버튼(홈·잠금·음량)을 CoreDevice HID로 보낸다. Mac의 커서·키보드·앞 앱은 바뀌지 않는다. 암호가 필요한 잠금 상태와 가로 방향에서는 입력을 거절하고, `type`은 한 번에 200자까지다. `view`는 Xcode Device Hub를 그 기기 페이지로 열며, 화면은 사용자가 View Screen을 눌러야 시작된다. mac-cu 자체의 실기기 화면 창은 없다. 결과의 "connection drained"는 기기가 처리했다는 보장이 아니므로 스크린샷으로 확인한다. `key`·`type`은 US 배열 키 코드를 보내므로 기기의 하드웨어 키보드 배열이 다르면 다른 글자가 들어간다. iPhone 14 Pro(iOS 27.2) USB 연결에서 홈·음량 버튼, 탭, 스와이프, 폴더 탭, 숫자 입력·삭제, 스크린샷, `view`와 Mac 비간섭을 확인했다. 연결 방식별 확인 상태는 physical-device.md에 있다.
 - 설치본을 서명할 Apple Development 인증서가 여러 개면 설치된 mac-cu와 같은 팀의 인증서를 먼저 고른다. 그런 인증서나 설치본이 없으면 환경 변수 `MAC_CU_SIGNING_TEAM`에 지정한 팀을, 그것도 맞지 않으면 이전처럼 처음 나온 인증서를 쓴다. 쓰지 않게 된 카메라 사용 설명(`NSCameraUsageDescription`)을 앱 정보에서 뺐다.
 
 - Fix SwiftUI recording preparation failing to load its sibling Python modules when the inspector launches the helper in isolated mode. Create its request with private permissions so the observer can validate it.

@@ -10,7 +10,7 @@ struct DecisionConfiguration { var model = "gpt-6-luna", apiKey = "", source = "
 enum DecisionSettings {
     static var keychainService: String { (Bundle.main.bundleIdentifier ?? "com.kakao.mac-cu") + ".decisions" }
     static let settingKey = "decisionConfiguration.v1"
-    static let environmentNames = ["MAC_CU_DECISION_MODEL", "OPENAI_API_KEY", "MAC_CU_WEBINSPECTOR_DEBUG"]
+    static let environmentNames = ["MAC_CU_DECISION_MODEL", "OPENAI_API_KEY"]
     private static func secQuery(_ extra: [CFString: Any] = [:]) -> CFDictionary {
         var q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: keychainService, kSecAttrAccount as String: "openai"]
         extra.forEach { q[$0.key as String] = $0.value }

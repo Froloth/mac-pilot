@@ -1,7 +1,7 @@
 # AGENTS.md
 
 - MacPilot MUST NOT depend on third-party libraries, including libraries copied into the repository. Use project-owned code, standard libraries, and frameworks supplied by the operating system or Xcode.
-- Modify the canonical `mac-computer-use/` and `simulator-pilot/` packages directly; both marketplaces point to these directories. There is no `plugins/` mirror.
+- Modify the canonical `mac-computer-use/` package directly; both marketplaces point to this directory. There is no `plugins/` mirror. Xcode Simulator and physical Apple device automation belongs to `Froloth/GestureHub`; do not add simulator, device, Web Inspector or sensor replay tools here.
 - Use the skill-creator workflow for material skill changes. Keep trigger wording consistent across SKILL.md, manifests, UI metadata and README.md; keep long guidance in references/.
 - Preserve manifest-relative setup resources, original attribution, user profiles, Keychain entries, captures and simulator data.
 - Do not include credentials, private service configuration, generated executables, browser profiles or local development evidence in Git or release archives. Do not reproduce removed identifiers in docs or commit messages.

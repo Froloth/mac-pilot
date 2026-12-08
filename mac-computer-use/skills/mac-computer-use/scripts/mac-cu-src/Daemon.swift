@@ -5,8 +5,7 @@ let supportFolder = savedAllowList.deletingLastPathComponent()
 let daemonSocket = supportFolder.appendingPathComponent("daemon.sock")
 let daemonBundle = supportFolder.appendingPathComponent("mac-cu.app")
 let daemonBundleID = "com.kakao.mac-cu"
-let toolNames = ["act": "앱 조작", "get_app_state": "창 읽기", "browser": "브라우저", "simulator": "시뮬레이터",
-                 "webinspector": "웹 인스펙터", "device": "실기기", "sensor_replay": "센서 재생", "decide": "판단"]
+let toolNames = ["act": "앱 조작", "get_app_state": "창 읽기", "browser": "브라우저", "decide": "판단"]
 
 func isNewer(_ a: String, than b: String) -> Bool {
     let parts = { (s: String) in s.split(separator: ".").map { Int($0) ?? 0 } }
@@ -27,7 +26,6 @@ func exchange(_ fd: Int32, _ message: [String: Any]) -> [String: Any]? {
 
 final class AgentSession: AppApprovalSession {
     let activityID = UUID(), fd: Int32
-    var physicalTestEnd: (device: UUID, reason: String)?, physicalTestAllowed: UUID?
     var lastEndedDesktopChain: (id: String, app: NSRunningApplication)?
     var agent = "?", version = "", identity: AgentIdentity?, env: [String: String] = [:], approvedApps: Set<String> = []
     var remoteLeases: [String: RemoteAppLease] = [:] // Owned by handleQueue, like approvedApps.
@@ -51,8 +49,6 @@ var connections: [AgentSession] = [], currentSession: AgentSession?, menuBar: Me
 let handleQueue = DispatchQueue(label: "mac-cu.handle", autoreleaseFrequency: .workItem)
 
 func quitDaemon() -> Never {
-    PhysicalXCTestSession.daemonWillExit()
-    if Thread.isMainThread { pasteboardRestore?.perform() } else { DispatchQueue.main.sync { pasteboardRestore?.perform() } }
     if Bundle.main.bundleIdentifier == daemonBundleID { unlink(daemonSocket.path) }
     exit(0)
 }
@@ -87,7 +83,6 @@ func serve(_ fd: Int32, host: String?) {
             conn.agent = msg.str("agent") ?? "?"; conn.version = msg.str("version") ?? ""
             let id = agentIdentity(hello: msg, agent: conn.agent, peer: peerProcess(of: fd))
             connectionsLock.withLock { conn.identity = id }
-            if id.pid > 0 { CollaborationStore.standard.sessions(seen: id, via: "mac-cu") }
             conn.env = (msg["env"] as? [String: String] ?? [:]).filter { DecisionSettings.environmentNames.contains($0.key) }
             conn.write(["mac-cu": "hello", "version": bundleVersion])
         case "quit": quitDaemon()
@@ -108,9 +103,8 @@ func serve(_ fd: Int32, host: String?) {
                 currentSession = conn; conn.beginRequest(msg["id"]); defer { conn.endRequest(); currentSession = nil }
                 let params = msg.dict("params") ?? [:]
                 if msg.str("method") == "tools/call" {
-                    if let id = conn.identity, id.pid > 0 { CollaborationStore.standard.sessions(seen: id, via: "mac-cu") }
                     let args = params.dict("arguments") ?? [:]
-                    let target = ["app", "page", "engine", "device"].lazy.compactMap { args.str($0) }.first ?? ""
+                    let target = ["app", "page", "engine"].lazy.compactMap { args.str($0) }.first ?? ""
                     connectionsLock.withLock { conn.current = (params.str("name") ?? "", target, Date()) }
                     DispatchQueue.main.async { menuBar?.showBusy(true) }
                 }
@@ -124,7 +118,7 @@ func serve(_ fd: Int32, host: String?) {
     conn.disconnect()
     handleQueue.async {
         conn.remoteLeases.removeAll()
-        endPhysicalXCTest(owner: conn.activityID); releaseDesktopFocus(owner: conn); desktopForgetAttempts(conn)
+        releaseDesktopFocus(owner: conn); desktopForgetAttempts(conn)
         sessions.values.forEach { $0.lastRenderedByClient.removeValue(forKey: conn.activityID) }
     }
     connectionsLock.withLock { connections.removeAll { $0 === conn } }
@@ -138,33 +132,6 @@ let modeLabels = ["auto": "auto · 뒤에서 조작하고, 안 될 때만 앞으
                   "foreground": "foreground · 매번 앞으로 가져와 조작",
                   "glow": "glow · 빛과 포인터", "steps": "steps · 빛·포인터와 목표·단계", "off": "off · 표시 없음"]
 
-private func explicitSimulatorClaims() -> [String: String] { simulatorClaims(explicitOnly: true).mapValues { $0.0 } }
-private func makePrepBackend(_ task: SimulatorPreparationTask) -> SimulatorPreparationBackend {
-    SimulatorPreparationBackend(task: task, claims: explicitSimulatorClaims)
-}
-private func openSimulatorLCD(_ id: String, task: SimulatorPreparationTask) throws -> String {
-    try handleQueue.sync {
-        try task.checkCancellation()
-        guard simulatorClaims(explicitOnly: true)[id] == nil else {
-            throw SimulatorPreparationError("다른 세션이 사용 중입니다. 해당 세션에서 확인한 뒤 LCD를 여세요.")
-        }
-        let device = try bootedDevice(id)
-        return try simulatorWindowAction(device, active: activeScreen(of: device), close: false)
-    }
-}
-
-extension SimulatorPreparationWindow {
-    static let shared = SimulatorPreparationWindow(backendFactory: makePrepBackend, claims: explicitSimulatorClaims, openLCD: openSimulatorLCD)
-}
-extension SimulatorMenuLauncher {
-    static let shared = SimulatorMenuLauncher(
-        backendFactory: makePrepBackend, claims: explicitSimulatorClaims, openLCD: openSimulatorLCD,
-        isLCDOpen: { simulatorWindows[$0] != nil },
-        focusLCD: { if let open = simulatorWindows[$0] { bringSimulatorWindowToFront(open) } },
-        notify: { SimulatorBudgetWatch.shared.notify(title: $0, body: $1) },
-        refreshBoards: { SimulatorStatusBoard.shared.refresh(); SimulatorBudgetWatch.shared.refresh() })
-}
-
 private final class MenuAction {
     let run: () -> Void, valid: (() -> Bool)?
     init(_ run: @escaping () -> Void, valid: (() -> Bool)? = nil) { self.run = run; self.valid = valid }
@@ -172,16 +139,14 @@ private final class MenuAction {
 
 final class MenuBar: NSObject, NSMenuDelegate, NSApplicationDelegate, NSMenuItemValidation {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-    let menu = NSMenu(), lcdMenu = NSMenu(title: "LCD"), launchSimulatorMenu = NSMenu(title: "시뮬레이터 실행")
+    let menu = NSMenu()
     var updateTitle = "업데이트 확인…", newVersion: String?
-    private var busy = false, trackingMenu = false
 
     override init() {
         super.init()
-        showBusy(false); item.menu = menu; [menu, lcdMenu, launchSimulatorMenu].forEach { $0.delegate = self }
+        showBusy(false); item.menu = menu; menu.delegate = self
         let main = NSMenu(), appMenu = NSMenu(), edit = NSMenu(title: "편집")
         add(appMenu, "설정…", key: ",") { DecisionSettingsWindow.shared.show() }
-        add(appMenu, "시뮬레이터 관리…") { SimulatorPreparationWindow.shared.show(); SimulatorStatusBoard.shared.refresh() }
         appMenu.addItem(.separator())
         add(appMenu, "mac-cu 종료", key: "q") { quitDaemon() }
         for (title, sel, key) in [("실행 취소", "undo:", "z"), ("다시 실행", "redo:", "Z"), ("오려두기", "cut:", "x"),
@@ -193,106 +158,52 @@ final class MenuBar: NSObject, NSMenuDelegate, NSApplicationDelegate, NSMenuItem
                 else { NSApp.sendAction(NSSelectorFromString(sel), to: ed, from: nil) }
             }
         }
-        for (title, sub) in [("mac-cu", appMenu), ("편집", edit), ("LCD", lcdMenu)] { add(main, title, submenu: sub) }
+        for (title, sub) in [("mac-cu", appMenu), ("편집", edit)] { add(main, title, submenu: sub) }
         NSApp.mainMenu = main
-
-        let board = SimulatorStatusBoard.shared, watch = SimulatorBudgetWatch.shared, launcher = SimulatorMenuLauncher.shared
-        board.onChange = { [weak self] in SimulatorStatusWindow.shared.redraw(); SimulatorPreparationWindow.shared.boardChanged(); self?.refreshWindowStatus() }
-        board.isShown = { [weak self] in self?.trackingMenu == true || !simulatorWindows.isEmpty || SimulatorStatusWindow.shared.isVisible || SimulatorPreparationWindow.shared.isVisible }
-        board.start()
-        watch.onChange = { [weak self] in self?.refreshWindowStatus() }; watch.start()
-        launcher.onStateChange = { [weak self] initial in guard let self else { return }; self.refreshWindowStatus(); if initial && self.trackingMenu { self.updateLaunchSimulatorMenu() } }
-        launcher.refreshInventory()
-
-        let obs = { (c: NotificationCenter, o: Any?, ns: [Notification.Name]) in
-            ns.forEach { c.addObserver(self, selector: #selector(self.windowStatusChanged), name: $0, object: o) }
-        }
-        obs(NotificationCenter.default, NSApp, [NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification,
-                                                NSApplication.didHideNotification, NSApplication.didUnhideNotification])
-        obs(NotificationCenter.default, nil, [NSApplication.didChangeScreenParametersNotification])
-        obs(NSWorkspace.shared.notificationCenter, nil, [NSWorkspace.didActivateApplicationNotification, NSWorkspace.activeSpaceDidChangeNotification])
     }
 
     private func add(_ target: NSMenu, _ title: String, key: String = "", mods: NSEvent.ModifierFlags? = nil,
-                     state: NSControl.StateValue = .off, enabled: Bool = true, indent: Int = 0,
+                     state: NSControl.StateValue = .off, enabled: Bool = true,
                      submenu: NSMenu? = nil, _ work: (() -> Void)? = nil) {
-        addValidated(target, title, key: key, mods: mods, state: state, enabled: enabled, indent: indent, submenu: submenu, valid: nil, work)
+        addValidated(target, title, key: key, mods: mods, state: state, enabled: enabled, submenu: submenu, valid: nil, work)
     }
     private func add(_ target: NSMenu, _ title: String, key: String = "", mods: NSEvent.ModifierFlags? = nil,
-                     state: NSControl.StateValue = .off, enabled: Bool = true, indent: Int = 0,
+                     state: NSControl.StateValue = .off, enabled: Bool = true,
                      submenu: NSMenu? = nil, valid: @escaping () -> Bool, _ work: @escaping () -> Void) {
-        addValidated(target, title, key: key, mods: mods, state: state, enabled: enabled, indent: indent, submenu: submenu, valid: valid, work)
+        addValidated(target, title, key: key, mods: mods, state: state, enabled: enabled, submenu: submenu, valid: valid, work)
     }
     private func addValidated(_ target: NSMenu, _ title: String, key: String, mods: NSEvent.ModifierFlags?,
-                              state: NSControl.StateValue, enabled: Bool, indent: Int,
+                              state: NSControl.StateValue, enabled: Bool,
                               submenu: NSMenu?, valid: (() -> Bool)?, _ work: (() -> Void)?) {
         let entry = makeMenuItem(title, action: work != nil ? #selector(runMenuAction(_:)) : nil, target: work != nil ? self : nil,
                                  key: key, rep: work.map { MenuAction($0, valid: valid) }, state: state, enabled: enabled)
         if let mods { entry.keyEquivalentModifierMask = mods }
-        entry.indentationLevel = indent; entry.submenu = submenu; target.addItem(entry)
+        entry.submenu = submenu; target.addItem(entry)
     }
     private func addLabels(_ target: NSMenu, _ lines: [String]) { lines.forEach { target.addItem(makeMenuItem($0, enabled: false)) } }
     @objc private func runMenuAction(_ s: NSMenuItem) { (s.representedObject as? MenuAction)?.run() }
     func validateMenuItem(_ item: NSMenuItem) -> Bool { (item.representedObject as? MenuAction)?.valid?() ?? true }
-    func showBusy(_ busy: Bool) { self.busy = busy; refreshWindowStatus() }
 
-    func refreshWindowStatus() {
+    func showBusy(_ busy: Bool) {
         let sym = busy ? "rectangle.and.hand.point.up.left.filled" : "rectangle.and.hand.point.up.left"
         item.button?.image = NSImage(systemSymbolName: sym, accessibilityDescription: "mac-cu")
         item.button?.imagePosition = .imageLeft
-        let windows = simulatorWindows.values.sorted { $0.window.title < $1.window.title }
-        SimulatorPreviewStacks.shared.update()
-        let bg = windows.filter { simulatorWindowVisibility($0.window) != .foreground }.count
-        let budget = SimulatorBudgetWatch.shared.snapshot, launching = SimulatorMenuLauncher.shared.activeLaunch
-        let lcd = windows.count == 1 ? " LCD · \(simulatorWindowVisibility(windows[0].window).rawValue)"
-            : windows.isEmpty ? "" : " LCD \(windows.count) · 배경 \(bg)"
-        item.button?.title = lcd + (launching != nil ? " · 시뮬레이터 실행 중…" : "")
-            + (budget.isOver ? " ⚠ 시뮬레이터 \(budget.count.total)/\(budget.limits.total)" : "")
-        item.button?.toolTip = (["mac-cu \(bundleVersion)"] + (launching.map { ["시뮬레이터 실행 중: \($0.name)"] } ?? [])
-            + (budget.isOver ? [budget.summary] : [])
-            + windows.map { "\($0.window.title) · \(simulatorWindowVisibility($0.window).rawValue)" }).joined(separator: "\n")
-        if !trackingMenu { updateLCDMenu() }
+        item.button?.toolTip = "mac-cu \(bundleVersion)"
     }
 
-    @objc func windowStatusChanged(_ n: Notification) { DispatchQueue.main.async { [weak self] in self?.refreshWindowStatus() } }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply { quitDaemon() }
-    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if let open = recentSimulatorWindowID.flatMap({ simulatorWindows[$0] }) ?? simulatorWindows.values.first { bringSimulatorWindowToFront(open) }
-        return false
-    }
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool { false }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
-        if menu === lcdMenu { updateLCDMenu(); return }
-        if menu === launchSimulatorMenu { updateLaunchSimulatorMenu(); return }
         menu.removeAllItems()
         addLabels(menu, ["mac-cu \(bundleVersion)"])
         add(menu, "설정…", key: ",") { DecisionSettingsWindow.shared.show() }
-        if !simulatorWindows.isEmpty { menu.addItem(.separator()); appendLCDItems(to: menu) }
         let sessions = connectionsLock.withLock { connections.map { ($0.identity?.label ?? $0.agent, $0.current) } }
         addLabels(menu, sessions.isEmpty ? ["연결된 세션 없음"] : sessions.map { agent, cur in
             guard let cur else { return "\(agent) · 대기" }
             let elapsed = String(format: "경과 %.1f초", Date().timeIntervalSince(cur.started))
             return [agent, toolNames[cur.tool] ?? cur.tool, cur.target, elapsed].filter { !$0.isEmpty }.joined(separator: " · ")
         })
-        menu.addItem(.separator())
-        let sims = SimulatorStatusBoard.shared.statuses, budget = SimulatorBudgetWatch.shared.snapshot
-        let names = Dictionary(sims.map { ($0.udid.uppercased(), $0.name) }, uniquingKeysWith: { first, _ in first })
-        addLabels(menu, [budget.summary] + sims.map { "  " + $0.line }
-            + CollaborationStore.standard.state().requests.filter(\.declined.isEmpty).map { "  요청: \($0.label) → \(names[$0.udid] ?? $0.udid)" }
-            + budget.devices.filter(\.previews).map { "  \($0.name) · Xcode Previews" }
-            + SimulatorBudgetWatch.shared.recentEvents.map { "  " + $0 })
-        if budget.isOver, !budget.unowned.isEmpty {
-            add(menu, "쓰는 곳 없는 기기 \(budget.unowned.count)대 지금 종료") { SimulatorBudgetWatch.shared.shutDownUnowned() }
-        }
-        let launcher = SimulatorMenuLauncher.shared
-        if let active = launcher.activeLaunch {
-            addLabels(menu, ["  실행 중: \(active.name)…"])
-            add(menu, "시뮬레이터 실행 취소") { SimulatorMenuLauncher.shared.cancelLaunch() }
-        } else if let error = launcher.lastLaunchError { addLabels(menu, ["  실행 실패: \(error)"]) }
-        add(menu, "시뮬레이터 실행", submenu: launchSimulatorMenu)
-        menu.addItem(simulatorLimitMenu(budget))
-        add(menu, "시뮬레이터 관리…") { SimulatorPreparationWindow.shared.show(); SimulatorStatusBoard.shared.refresh() }
-        add(menu, "시뮬레이터 상태 창 열기…") { SimulatorStatusWindow.shared.show() }
         menu.addItem(.separator())
         for p in [Permission.accessibility, .screenRecording] {
             let ok = p.isGranted, name = p == .accessibility ? "손쉬운 사용" : "화면 기록"
@@ -310,78 +221,6 @@ final class MenuBar: NSObject, NSMenuDelegate, NSApplicationDelegate, NSMenuItem
         menu.addItem(.separator())
         add(menu, newVersion.map { "\($0)으로 업데이트" } ?? updateTitle) { showUpdateGuidance() }
         add(menu, "종료") { quitDaemon() }
-    }
-
-    func menuWillOpen(_ menu: NSMenu) {
-        guard menu === self.menu else { return }
-        trackingMenu = true; SimulatorStatusBoard.shared.refresh(); SimulatorBudgetWatch.shared.refresh(); SimulatorMenuLauncher.shared.refreshInventory()
-    }
-    func menuDidClose(_ menu: NSMenu) { guard menu === self.menu else { return }; trackingMenu = false; refreshWindowStatus() }
-
-    func updateLaunchSimulatorMenu() {
-        launchSimulatorMenu.removeAllItems()
-        let launcher = SimulatorMenuLauncher.shared, claims = explicitSimulatorClaims(), groups = SimulatorMenuLauncher.groups(from: launcher.inventory)
-        if !launcher.hasLoaded && launcher.isRefreshing { addLabels(launchSimulatorMenu, ["시뮬레이터 목록을 읽는 중…"]) }
-        else if groups.isEmpty { addLabels(launchSimulatorMenu, [launcher.lastRefreshError.map { "목록 읽기 실패: \($0)" } ?? "사용 가능한 시뮬레이터 없음"]) }
-        else {
-            let addDevices: ([PreparedSimulatorDevice], NSMenu) -> Void = { devices, target in
-                for d in devices {
-                    let openLCD = simulatorWindows[d.id] != nil, launching = launcher.activeLaunch?.id == d.id, claim = claims[d.id]
-                    let ok = SimulatorMenuLauncher.canLaunch(d, openLCD: openLCD, launching: launching, claim: claim, busy: launcher.activeLaunch != nil)
-                    let title = SimulatorMenuLauncher.deviceMenuTitle(d, openLCD: openLCD, launching: launching, claim: claim)
-                    self.add(target, title, state: (openLCD || d.booted) ? .on : .off, enabled: ok,
-                             ok ? { SimulatorMenuLauncher.shared.launch(deviceID: d.id, deviceName: d.name) } : nil)
-                }
-            }
-            if groups.count == 1, let only = groups.first { addLabels(launchSimulatorMenu, [only.title]); addDevices(only.devices, launchSimulatorMenu) }
-            else { for g in groups { let sub = NSMenu(title: g.title); addDevices(g.devices, sub); add(launchSimulatorMenu, "\(g.title) (\(g.devices.count)대)", submenu: sub) } }
-        }
-        launchSimulatorMenu.addItem(.separator())
-        add(launchSimulatorMenu, launcher.isRefreshing ? "목록 새로고침 중…" : "목록 새로고침",
-            launcher.isRefreshing ? nil : { SimulatorMenuLauncher.shared.refreshInventory(force: true) })
-    }
-
-    func updateLCDMenu() {
-        lcdMenu.removeAllItems()
-        if simulatorWindows.isEmpty { addLabels(lcdMenu, ["열린 LCD 창 없음"]) } else { appendLCDItems(to: lcdMenu) }
-    }
-
-    func appendLCDItems(to targetMenu: NSMenu) {
-        let windows = simulatorWindows.values.sorted { $0.window.title < $1.window.title }
-        addLabels(targetMenu, ["LCD 창 \(windows.count)개"])
-        let recent = recentSimulatorWindowID.flatMap { simulatorWindows[$0]?.id } ?? windows.first?.id
-        for open in windows {
-            let id = open.id, vis = simulatorWindowVisibility(open.window), needsPreview = open.needsPreview
-            add(targetMenu, "\(open.window.title) · \(vis.rawValue)", state: vis == .foreground ? .on : .off) {
-                if let w = simulatorWindows[id] { bringSimulatorWindowToFront(w) }
-            }
-            let state = SimulatorPreviewWindow.isHiddenByUser ? "설정으로 숨김" : !needsPreview ? "숨김 (LCD 보임)" :
-                open.preview?.dismissed == true ? "개별 숨김" : open.preview?.isCollapsed == true ? "접힘 (+N)" :
-                (open.preview?.panel).map { $0.isVisible || $0.isMiniaturized ? simulatorWindowVisibility($0).rawValue : "닫힘" } ?? "자동 표시"
-            let sc = targetMenu === lcdMenu && id == recent
-            add(targetMenu, "프리뷰 · \(state)", key: sc ? "p" : "", mods: sc ? [.command, .shift] : nil,
-                enabled: needsPreview && !SimulatorPreviewWindow.isHiddenByUser, indent: 1,
-                valid: { simulatorWindows[id].map { $0.needsPreview && !SimulatorPreviewWindow.isHiddenByUser } ?? false }) { simulatorWindows[id]?.showPreview() }
-            add(targetMenu, "도구 표시", key: sc ? "t" : "", mods: sc ? [.command, .shift] : nil,
-                state: open.content.toolsVisible ? .on : .off, indent: 1) { simulatorWindows[id]?.toggleToolbox() }
-            add(targetMenu, "기기 메뉴", indent: 1, submenu: open.deviceMenu())
-        }
-        add(targetMenu, "프리뷰 불투명도", submenu: SimulatorPreviewWindow.opacityMenu())
-        targetMenu.addItem(SimulatorPreviewWindow.hiddenMenuItem())
-        add(targetMenu, "프리뷰 전체 정렬") { [weak self] in SimulatorPreviewStacks.shared.arrangeAll(); self?.refreshWindowStatus() }
-    }
-
-    func simulatorLimitMenu(_ budget: SimulatorBudgetSnapshot) -> NSMenuItem {
-        let sub = NSMenu(), limits = budget.limits, disk = limits.freeDiskGiB.map { ", 디스크 여유 \($0)GB" } ?? ""
-        add(sub, "자동: \(limits.automaticTotal)대 (메모리 \(limits.memoryGiB)GB\(disk))", state: limits.automatic ? .on : .off) {
-            SimulatorBudgetWatch.shared.update { $0.manualTotal = nil }
-        }
-        for n in 1...8 { add(sub, "\(n)대", state: !limits.automatic && limits.total == n ? .on : .off) { SimulatorBudgetWatch.shared.update { $0.manualTotal = n } } }
-        sub.addItem(.separator())
-        addLabels(sub, ["기본 세트는 \(limits.defaultSet)대까지 (Xcode Previews 한 자리)"])
-        add(sub, "제한을 넘으면 \(budget.config.idleMinutes)분 동안 쓰는 곳 없는 기기 자동 종료",
-            state: budget.config.autoShutdown ? .on : .off) { SimulatorBudgetWatch.shared.update { $0.autoShutdown.toggle() } }
-        let entry = makeMenuItem("시뮬레이터 동시 실행 제한"); entry.submenu = sub; return entry
     }
 }
 
