@@ -125,6 +125,7 @@ var realDesktopInput: DesktopFocus?
 @discardableResult func closeDesktopFocus(_ held: DesktopFocus, restore: Bool = true) -> Bool {
     guard desktopHold === held else { return false }; desktopHold = nil
     if let id = held.id { held.owner.lastEndedDesktopChain = (id, held.session.app) }
+    coordination.release(resource: .desktopFocus, sessionID: held.owner.activityID.uuidString)
     return held.finish(restore: restore)
 }
 func releaseDesktopFocus(owner: AgentSession) { if let h = desktopHold, h.owner === owner { closeDesktopFocus(h) } }
@@ -136,7 +137,11 @@ func guardDesktopAct(_ chain: String?, session: Session, owner: AgentSession) th
     guard let held = desktopHold else {
         try axCheck(chain == nil || chain == "begin", "Unknown or expired foreground chain. Inspect state before starting again."); return
     }
-    try axCheck(held.owner === owner && held.session === session, "Desktop focus is busy.")
+    if held.owner !== owner {
+        let pidText = held.owner.identity.map { " (PID \($0.pid))" } ?? ""
+        throw ToolError("Desktop focus is held by \(held.owner.approvalLabel)\(pidText) on \(held.session.name). Retry after they finish or increase wait.")
+    }
+    try axCheck(held.session === session, "Desktop focus is busy with \(held.session.name).")
     try axCheck(chain == held.id && (chain != nil || held.popover != nil), "Supply the active foreground chain ID.")
     do { try held.validate() } catch { closeDesktopFocus(held); throw error }
 }
@@ -157,6 +162,7 @@ func acquireDesktopFocus(session: Session, owner: AgentSession, chain: String?, 
     let held = try DesktopFocus(owner: owner, session: session, begin: chain == "begin", action: action)
     try axCheck(admission == nil || admission?.window == held.target, "The background attempt window changed. Inspect the current target before sending input.")
     desktopHold = held
+    _ = coordination.acquire(resource: .desktopFocus, holder: owner.coordinationHolder(tool: "act", purpose: session.name), waitSeconds: 0)
     do {
         if frontmostPID() != session.pid { bringToFront(session, window: held.target) }
         try held.validate(); try held.watch(); try held.validate(); if held.id != nil { held.renew() }

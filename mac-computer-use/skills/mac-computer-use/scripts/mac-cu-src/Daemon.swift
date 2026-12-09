@@ -25,12 +25,14 @@ func exchange(_ fd: Int32, _ message: [String: Any]) -> [String: Any]? {
 // MARK: - Daemon
 
 final class AgentSession: AppApprovalSession {
-    let activityID = UUID(), fd: Int32
+    let activityID = UUID(), fd: Int32, connectedAt = Date()
+    let dispatchQueue = DispatchQueue(label: "mac-cu.session")
     var lastEndedDesktopChain: (id: String, app: NSRunningApplication)?
     var agent = "?", version = "", identity: AgentIdentity?, env: [String: String] = [:], approvedApps: Set<String> = []
     var remoteLeases: [String: RemoteAppLease] = [:] // Owned by handleQueue, like approvedApps.
     var approvalLabel: String { identity?.label ?? "mac-cu · \(activityID.uuidString)" }
     var current: (tool: String, target: String, started: Date)?
+    var queuedState: (resource: String, position: Int, since: Date)?
     private let lock = NSLock()
     private var disconnected = false, requestID = "", cancelledIDs: Set<String> = []
 
@@ -47,14 +49,156 @@ final class AgentSession: AppApprovalSession {
     /// Cancellation of one request served off handleQueue (tutor wait).
     func isCancelled(_ id: Any) -> Bool { lock.withLock { disconnected || cancelledIDs.contains(String(reflecting: id)) } }
     func forget(_ id: Any) { lock.withLock { _ = cancelledIDs.remove(String(reflecting: id)) } }
+    func coordinationHolder(tool: String, purpose: String? = nil) -> CoordinationHolder {
+        CoordinationHolder(
+            sessionID: activityID.uuidString, label: approvalLabel,
+            agent: identity?.agent ?? agent, project: identity?.project ?? "",
+            pid: identity?.pid ?? getpid(), processStart: identity?.processStart,
+            tool: tool, acquiredAt: Date(), purpose: purpose
+        )
+    }
 }
 
 let connectionsLock = NSLock()
 var connections: [AgentSession] = [], currentSession: AgentSession?, menuBar: MenuBar?
 let handleQueue = DispatchQueue(label: "mac-cu.handle", autoreleaseFrequency: .workItem)
+let coordination = CoordinationCoordinator()
+
+private func canonicalCoordinationAppKey(_ raw: String) -> String {
+    let wanted = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    guard !wanted.isEmpty else { return wanted }
+    let visible = DispatchQueue.main.sync { NSWorkspace.shared.runningApplications }
+        .filter { [.regular, .accessory].contains($0.activationPolicy) }
+    if case .one(let idx) = matchApp(visible.map(identity), wanted: wanted) {
+        let matched = visible[idx]
+        return (matched.bundleIdentifier ?? matched.localizedName ?? wanted).lowercased()
+    }
+    return wanted
+}
+
+private func acquireCoordinationResources(for toolName: String, args: [String: Any], session: AgentSession,
+                                          isCancelled: @escaping () -> Bool) throws -> (transient: [CoordinationResource], checkFocus: Bool, checkTutor: Bool) {
+    func waitError(_ res: CoordinationResource, _ outcome: CoordinationAcquireOutcome) -> ToolError {
+        switch outcome {
+        case .timedOut(let holder, let pos):
+            return ToolError("\(res.label) is held by \(holder.label) (PID \(holder.pid), queue #\(pos)). Retry after they finish or increase wait.")
+        case .cancelled:
+            return ToolError("Cancelled while waiting for \(res.label).")
+        case .acquired:
+            return ToolError("Unexpected coordination state.")
+        }
+    }
+    func onQueue(_ res: CoordinationResource, since: Date) -> (Int) -> Void {
+        return { pos in
+            connectionsLock.withLock {
+                session.queuedState = pos > 0 ? (res.label, pos, since) : nil
+            }
+            DispatchQueue.main.async { menuBar?.refreshStatus() }
+        }
+    }
+
+    var transient: [CoordinationResource] = []
+    let sessionID = session.activityID.uuidString
+    do {
+        switch toolName {
+        case "act":
+            if args.bool("end") == true { return ([], false, false) }
+            let app = args.str("app") ?? ""
+            let waitSeconds = max(0, min(args.dbl("wait") ?? 15, 120))
+            let inputMode = modes()["input"] ?? "auto"
+            let chain = args.str("chain")
+            let explicitContinuation = chain.map { $0 != "begin" } ?? false
+            let needsFocus = chain != nil || args.bool("foreground") == true || inputMode == "foreground"
+            let holder = session.coordinationHolder(tool: "act", purpose: app.isEmpty ? nil : app)
+            let since = Date()
+            if !explicitContinuation {
+                let focusOutcome = needsFocus
+                    ? coordination.acquire(resource: .desktopFocus, holder: holder, waitSeconds: waitSeconds,
+                                            isCancelled: isCancelled, onQueuePosition: onQueue(.desktopFocus, since: since))
+                    : coordination.waitUntilFree(resource: .desktopFocus, waiter: holder, waitSeconds: waitSeconds,
+                                                isCancelled: isCancelled, onQueuePosition: onQueue(.desktopFocus, since: since))
+                guard case .acquired = focusOutcome else { throw waitError(.desktopFocus, focusOutcome) }
+                if needsFocus { transient.append(.desktopFocus) }
+            }
+            if !app.isEmpty {
+                let appRes = CoordinationResource.app(canonicalCoordinationAppKey(app))
+                let appOutcome = coordination.acquire(resource: appRes, holder: holder, waitSeconds: waitSeconds,
+                                                      isCancelled: isCancelled, onQueuePosition: onQueue(appRes, since: since))
+                guard case .acquired = appOutcome else { throw waitError(appRes, appOutcome) }
+                transient.append(appRes)
+            }
+            return (transient, needsFocus, false)
+
+        case "browser":
+            let action = args.str("action") ?? ""
+            let readOnly = ["tabs", "page", "screenshot", "network", "response_body", "console", "cookies", "wait"]
+            guard !readOnly.contains(action) else { return ([], false, false) }
+            let waitSeconds = max(0, min(args.dbl("wait") ?? 15, 120))
+            let engine = args.str("engine") ?? "apple_events"
+            let browserRes = CoordinationResource.browser(engine)
+            let holder = session.coordinationHolder(tool: "browser", purpose: action)
+            let since = Date()
+            let focusOutcome = coordination.waitUntilFree(resource: .desktopFocus, waiter: holder, waitSeconds: waitSeconds,
+                                                        isCancelled: isCancelled, onQueuePosition: onQueue(.desktopFocus, since: since))
+            guard case .acquired = focusOutcome else { throw waitError(.desktopFocus, focusOutcome) }
+            let browserOutcome = coordination.acquire(resource: browserRes, holder: holder, waitSeconds: waitSeconds,
+                                                      isCancelled: isCancelled, onQueuePosition: onQueue(browserRes, since: since))
+            guard case .acquired = browserOutcome else { throw waitError(browserRes, browserOutcome) }
+            return ([browserRes], false, false)
+
+        case "tutor":
+            guard args.str("action") == "start" else { return ([], false, false) }
+            let waitSeconds = max(0, min(args.dbl("wait") ?? 0, 120))
+            let app = args.str("app") ?? ""
+            let holder = session.coordinationHolder(tool: "tutor", purpose: app.isEmpty ? nil : app)
+            let since = Date()
+            let outcome = coordination.acquire(resource: .tutor, holder: holder, waitSeconds: waitSeconds,
+                                               isCancelled: isCancelled, onQueuePosition: onQueue(.tutor, since: since))
+            guard case .acquired = outcome else { throw waitError(.tutor, outcome) }
+            return ([], false, true)
+
+        default:
+            return ([], false, false)
+        }
+    } catch {
+        for r in transient { coordination.release(resource: r, sessionID: sessionID) }
+        throw error
+    }
+}
+
+func withCoordinationNotices(_ result: [String: Any], sessionID: String) -> [String: Any] {
+    let waiting = coordination.waiters(for: sessionID)
+    guard !waiting.isEmpty else { return result }
+    var out = result
+    var info = out.dict("structuredContent") ?? [:]
+    var waitRows: [[String: Any]] = []
+    var lines: [String] = []
+    for (resource, waiters) in waiting {
+        for (idx, w) in waiters.enumerated() {
+            waitRows.append([
+                "resource": resource.key, "resourceLabel": resource.label, "position": idx + 1,
+                "session": w.sessionID, "label": w.label, "agent": w.agent, "project": w.project, "pid": Int(w.pid),
+            ])
+        }
+        let names = waiters.map(\.label).joined(separator: ", ")
+        lines.append("Coordination: \(names) waiting for \(resource.label).")
+    }
+    info["coordination"] = ["waiting": waitRows]
+    out["structuredContent"] = info
+    var content = out.dicts("content") ?? []
+    let note = lines.joined(separator: " ")
+    if let first = content.first, first.str("type") == "text", let text = first.str("text") {
+        content[0]["text"] = text.isEmpty ? note : text + "\n\n" + note
+    } else {
+        content.append(["type": "text", "text": note])
+    }
+    out["content"] = content
+    return out
+}
 
 func quitDaemon() -> Never {
     TutorRuntime.shared.stopAll()
+    coordination.releaseAll(sessionID: "")
     if Bundle.main.bundleIdentifier == daemonBundleID { unlink(daemonSocket.path) }
     exit(0)
 }
@@ -72,7 +216,43 @@ func runDaemon() -> Never {
     Thread.detachNewThread { while true { if let c = acceptClient(server) { Thread.detachNewThread { serve(c, host: host) } } } }
     NSApplication.shared.setActivationPolicy(.accessory)
     if let path = Bundle.main.path(forResource: "AppIcon", ofType: "icns") { NSApp.applicationIconImage = NSImage(contentsOfFile: path) }
-    menuBar = MenuBar(); NSApp.delegate = menuBar; NSApplication.shared.run(); quitDaemon()
+    menuBar = MenuBar(); NSApp.delegate = menuBar
+    coordination.onChange = { DispatchQueue.main.async { menuBar?.refreshStatus() } }
+    NSApplication.shared.run(); quitDaemon()
+}
+
+private func daemonStatusPayload(excluding sessionID: UUID? = nil) -> [String: Any] {
+    let sessionRows = connectionsLock.withLock {
+        connections.compactMap { c -> [String: Any]? in
+            if c.activityID == sessionID { return nil }
+            if c.identity == nil && c.agent == "?" { return nil }
+            var row: [String: Any] = [
+                "id": c.activityID.uuidString,
+                "agent": c.identity?.agent ?? c.agent,
+                "project": c.identity?.project ?? "",
+                "label": c.identity?.label ?? c.agent,
+                "pid": Int(c.identity?.pid ?? 0),
+                "alive": c.identity.map { isProcessAlive(pid: $0.pid, start: $0.processStart) } ?? true,
+                "connectedAt": Int(c.connectedAt.timeIntervalSince1970),
+            ]
+            if let cur = c.current {
+                row["state"] = "busy"; row["tool"] = cur.tool; row["target"] = cur.target
+                row["elapsedSeconds"] = (Date().timeIntervalSince(cur.started) * 10).rounded() / 10
+            } else if let q = c.queuedState {
+                row["state"] = "queued"; row["resource"] = q.resource; row["position"] = q.position
+                row["elapsedSeconds"] = (Date().timeIntervalSince(q.since) * 10).rounded() / 10
+            } else {
+                row["state"] = "idle"
+            }
+            return row
+        }
+    }
+    var payload = coordination.statusJSON(sessions: sessionRows)
+    payload["mac-cu"] = "status"
+    payload["version"] = bundleVersion
+    payload["running"] = true
+    if let tutor = TutorRuntime.shared.menuStatus { payload["tutor"] = tutor }
+    return payload
 }
 
 func serve(_ fd: Int32, host: String?) {
@@ -82,6 +262,7 @@ func serve(_ fd: Int32, host: String?) {
     }
     let conn = AgentSession(fd: fd)
     connectionsLock.withLock { connections.append(conn) }
+    DispatchQueue.main.async { menuBar?.refreshStatus() }
     readLines(fd) { line in
         guard let msg = parseJSONDict(line) else { return true }
         switch msg.str("mac-cu") {
@@ -91,6 +272,9 @@ func serve(_ fd: Int32, host: String?) {
             connectionsLock.withLock { conn.identity = id }
             conn.env = (msg["env"] as? [String: String] ?? [:]).filter { DecisionSettings.environmentNames.contains($0.key) }
             conn.write(["mac-cu": "hello", "version": bundleVersion])
+            DispatchQueue.main.async { menuBar?.refreshStatus() }
+        case "status":
+            conn.write(daemonStatusPayload(excluding: conn.activityID))
         case "quit": quitDaemon()
         case "permissions":
             handleQueue.async {
@@ -110,39 +294,78 @@ func serve(_ fd: Int32, host: String?) {
                let args = params.dict("arguments"), args.str("action") == "wait" {
                 DispatchQueue.global(qos: .userInitiated).async {
                     defer { conn.forget(id) }
-                    let result: [String: Any]
+                    var result: [String: Any]
                     do { result = try TutorRuntime.shared.tool(args, session: conn, isCancelled: { conn.isCancelled(id) }) }
                     catch let e as ToolError { result = textResult(e.message, isError: true) }
                     catch { result = textResult("\(error)", isError: true) }
+                    result = withCoordinationNotices(result, sessionID: conn.activityID.uuidString)
                     conn.write(["jsonrpc": "2.0", "id": id, "result": result])
                 }
                 return true
             }
-            handleQueue.async {
-                currentSession = conn; conn.beginRequest(msg["id"]); defer { conn.endRequest(); currentSession = nil }
+            conn.dispatchQueue.async {
+                let reqID = msg["id"]
+                let method = msg.str("method")
                 let params = msg.dict("params") ?? [:]
-                if msg.str("method") == "tools/call" {
-                    let args = params.dict("arguments") ?? [:]
-                    let target = ["app", "page", "engine"].lazy.compactMap { args.str($0) }.first ?? ""
-                    connectionsLock.withLock { conn.current = (params.str("name") ?? "", target, Date()) }
-                    DispatchQueue.main.async { menuBar?.showBusy(true) }
+                let toolName = params.str("name") ?? ""
+                let args = params.dict("arguments") ?? [:]
+                var transient: [CoordinationResource] = []
+                var checkFocus = false
+                var checkTutor = false
+
+                if method == "tools/call", let reqID {
+                    do {
+                        (transient, checkFocus, checkTutor) = try acquireCoordinationResources(
+                            for: toolName, args: args, session: conn, isCancelled: { conn.isCancelled(reqID) }
+                        )
+                    } catch let e as ToolError {
+                        conn.forget(reqID)
+                        conn.write(["jsonrpc": "2.0", "id": reqID, "result": withEffect(textResult(e.message, isError: true), .refused)])
+                        return
+                    } catch {
+                        conn.forget(reqID)
+                        conn.write(["jsonrpc": "2.0", "id": reqID, "result": withEffect(textResult("\(error)", isError: true), .refused)])
+                        return
+                    }
                 }
-                if let reply = handle(msg) { conn.write(reply) }
-                connectionsLock.withLock { conn.current = nil }
-                DispatchQueue.main.async { menuBar?.showBusy(false) }
+
+                handleQueue.sync {
+                    currentSession = conn; conn.beginRequest(reqID)
+                    defer {
+                        conn.endRequest(); currentSession = nil
+                        if let reqID { conn.forget(reqID) }
+                        for r in transient {
+                            if r == .desktopFocus, checkFocus, desktopHold?.owner === conn { continue }
+                            coordination.release(resource: r, sessionID: conn.activityID.uuidString)
+                        }
+                        if checkTutor, !TutorRuntime.shared.isOwned(by: conn) {
+                            coordination.release(resource: .tutor, sessionID: conn.activityID.uuidString)
+                        }
+                    }
+                    if method == "tools/call" {
+                        let target = ["app", "page", "engine"].lazy.compactMap { args.str($0) }.first ?? ""
+                        connectionsLock.withLock { conn.current = (toolName, target, Date()); conn.queuedState = nil }
+                        DispatchQueue.main.async { menuBar?.showBusy(true) }
+                    }
+                    if let reply = handle(msg) { conn.write(reply) }
+                    connectionsLock.withLock { conn.current = nil }
+                    DispatchQueue.main.async { menuBar?.showBusy(false) }
+                }
             }
         }
         return true
     }
     conn.disconnect()
     TutorRuntime.shared.stopIfOwned(by: conn)
+    coordination.releaseAll(sessionID: conn.activityID.uuidString)
     handleQueue.async {
         conn.remoteLeases.removeAll()
         releaseDesktopFocus(owner: conn); desktopForgetAttempts(conn)
         sessions.values.forEach { $0.lastRenderedByClient.removeValue(forKey: conn.activityID) }
     }
     connectionsLock.withLock { connections.removeAll { $0 === conn } }
-    handleQueue.async { close(fd) }
+    DispatchQueue.main.async { menuBar?.refreshStatus() }
+    conn.dispatchQueue.async { handleQueue.async { close(fd) } }
 }
 
 // MARK: - The menu
@@ -161,6 +384,7 @@ final class MenuBar: NSObject, NSMenuDelegate, NSApplicationDelegate, NSMenuItem
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     let menu = NSMenu()
     var updateTitle = "업데이트 확인…", newVersion: String?
+    private var busyFlag = false
 
     override init() {
         super.init()
@@ -205,10 +429,20 @@ final class MenuBar: NSObject, NSMenuDelegate, NSApplicationDelegate, NSMenuItem
     func validateMenuItem(_ item: NSMenuItem) -> Bool { (item.representedObject as? MenuAction)?.valid?() ?? true }
 
     func showBusy(_ busy: Bool) {
+        busyFlag = busy
+        refreshStatus()
+    }
+
+    func refreshStatus() {
+        let snap = coordination.snapshot()
+        let activeSessions = connectionsLock.withLock { connections.contains { $0.current != nil } }
+        let busy = busyFlag || activeSessions || !snap.holders.isEmpty
         let sym = busy ? "rectangle.and.hand.point.up.left.filled" : "rectangle.and.hand.point.up.left"
         item.button?.image = NSImage(systemSymbolName: sym, accessibilityDescription: "mac-cu")
         item.button?.imagePosition = .imageLeft
-        item.button?.toolTip = "mac-cu \(bundleVersion)"
+        let waiters = snap.totalWaiters
+        item.button?.title = waiters > 0 ? " 대기 \(waiters)" : ""
+        item.button?.toolTip = waiters > 0 ? "mac-cu \(bundleVersion) · 대기열 \(waiters)" : "mac-cu \(bundleVersion)"
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply { quitDaemon() }
@@ -218,12 +452,51 @@ final class MenuBar: NSObject, NSMenuDelegate, NSApplicationDelegate, NSMenuItem
         menu.removeAllItems()
         addLabels(menu, ["mac-cu \(bundleVersion)"])
         add(menu, "설정…", key: ",") { DecisionSettingsWindow.shared.show() }
-        let sessions = connectionsLock.withLock { connections.map { ($0.identity?.label ?? $0.agent, $0.current) } }
-        addLabels(menu, sessions.isEmpty ? ["연결된 세션 없음"] : sessions.map { agent, cur in
-            guard let cur else { return "\(agent) · 대기" }
-            let elapsed = String(format: "경과 %.1f초", Date().timeIntervalSince(cur.started))
-            return [agent, toolNames[cur.tool] ?? cur.tool, cur.target, elapsed].filter { !$0.isEmpty }.joined(separator: " · ")
+        menu.addItem(.separator())
+        let sessions = connectionsLock.withLock {
+            connections.map { ($0.identity?.label ?? $0.agent, $0.identity?.pid ?? 0, $0.current, $0.queuedState) }
+        }
+        addLabels(menu, ["에이전트 세션"])
+        addLabels(menu, sessions.isEmpty ? ["  연결된 세션 없음"] : sessions.map { label, pid, cur, queued in
+            let pidTag = pid > 0 ? " (PID \(pid))" : ""
+            if let cur {
+                let elapsed = String(format: "%.1f초", Date().timeIntervalSince(cur.started))
+                return "  " + [label + pidTag, toolNames[cur.tool] ?? cur.tool, cur.target, elapsed].filter { !$0.isEmpty }.joined(separator: " · ")
+            }
+            if let queued {
+                let elapsed = String(format: "%.1f초", Date().timeIntervalSince(queued.since))
+                return "  \(label)\(pidTag) · 대기열 #\(queued.position) (\(queued.resource)) · \(elapsed)"
+            }
+            return "  \(label)\(pidTag) · 대기"
         })
+        let snap = coordination.snapshot()
+        if !snap.holders.isEmpty || !snap.queues.isEmpty {
+            menu.addItem(.separator())
+            addLabels(menu, ["점유 · 대기열"])
+            let resources = Array(Set(snap.holders.keys).union(snap.queues.keys)).sorted { $0.key < $1.key }
+            for res in resources {
+                if let holder = snap.holders[res] {
+                    let elapsed = String(format: "%.1f초", max(0, Date().timeIntervalSince(holder.acquiredAt)))
+                    let title = "  \(res.label) · \(holder.label) · \(elapsed)"
+                    if res == .desktopFocus {
+                        let sub = NSMenu()
+                        add(sub, "포커스 강제 해제") {
+                            handleQueue.async {
+                                if let h = desktopHold { _ = closeDesktopFocus(h) }
+                                else { _ = coordination.forceRelease(resource: .desktopFocus) }
+                            }
+                        }
+                        add(menu, title, submenu: sub)
+                    } else {
+                        addLabels(menu, [title])
+                    }
+                }
+                for (idx, waiter) in (snap.queues[res] ?? []).enumerated() {
+                    let elapsed = String(format: "%.1f초", max(0, Date().timeIntervalSince(waiter.enqueuedAt)))
+                    addLabels(menu, ["    대기 #\(idx + 1) · \(waiter.label) (PID \(waiter.pid)) · \(elapsed)"])
+                }
+            }
+        }
         if let tutor = TutorRuntime.shared.menuStatus {
             menu.addItem(.separator())
             addLabels(menu, [tutor])
@@ -335,3 +608,45 @@ func runClient() -> Never {
     exit(0)
 }
 func runQuitDaemonCommand() -> Never { if let fd = connectSocket(daemonSocket) { stopDaemon(fd) }; exit(0) }
+func runStatusCommand(json: Bool) -> Never {
+    guard let fd = connectSocket(daemonSocket), let reply = exchange(fd, ["mac-cu": "status"]) else {
+        let empty: [String: Any] = ["running": false, "sessions": [], "holders": [], "queues": []]
+        if json, let data = encodeJSON(empty) { print(String(decoding: data, as: UTF8.self)) }
+        else { print("mac-cu daemon is not running.") }
+        exit(0)
+    }
+    close(fd)
+    if json, let data = encodeJSON(reply) {
+        print(String(decoding: data, as: UTF8.self))
+        exit(0)
+    }
+    let version = reply.str("version") ?? "?"
+    let sessions = reply.dicts("sessions") ?? []
+    let holders = reply.dicts("holders") ?? []
+    let queues = reply.dicts("queues") ?? []
+    print("mac-cu \(version) (running)")
+    if let tutor = reply.str("tutor") { print("Tutor: \(tutor)") }
+    print("Sessions (\(sessions.count)):")
+    for s in sessions {
+        let label = s.str("label") ?? "?"
+        let pid = s.int("pid") ?? 0
+        let state = s.str("state") ?? "idle"
+        let tool = s.str("tool") ?? s.str("resource") ?? ""
+        print("  - \(label) (PID \(pid)) [\(state)] \(tool)")
+    }
+    if !holders.isEmpty {
+        print("Holders (\(holders.count)):")
+        for h in holders {
+            print("  - \(h.str("resourceLabel") ?? h.str("resource") ?? "?"): \(h.str("label") ?? "?") (PID \(h.int("pid") ?? 0))")
+        }
+    }
+    if !queues.isEmpty {
+        print("Queues (\(queues.count)):")
+        for q in queues {
+            let res = q.str("resourceLabel") ?? q.str("resource") ?? "?"
+            let waiters = q.dicts("waiters") ?? []
+            print("  - \(res): " + waiters.map { "#\($0.int("position") ?? 0) \($0.str("label") ?? "?")" }.joined(separator: ", "))
+        }
+    }
+    exit(0)
+}

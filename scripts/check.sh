@@ -30,6 +30,8 @@ swiftc -parse-as-library "$src/Browser.swift" "$src/Support.swift" "$tests/brows
 isolated "$out/browser-safety"
 swiftc -parse-as-library "$src/AppMatching.swift" "$tests/app-matching-selfcheck.swift" -o "$out/app-matching"
 isolated "$out/app-matching"
+swiftc -parse-as-library "$src/Support.swift" "$src/CoordinationQueue.swift" "$tests/coordination-selfcheck.swift" -o "$out/coordination"
+isolated "$out/coordination"
 # mac-tutor: pure model/layout/security rules headlessly (plus a source scan of the Tutor files), then the pane and
 # spotlight panels offscreen under the bounded watchdog. Neither links the runtime, so no AX read or target app is involved.
 swiftc -parse-as-library "$src/TutorModel.swift" "$src/TutorLayout.swift" "$src/SecurityBroker.swift" "$tests/tutor-model-selfcheck.swift" -o "$out/tutor-model"

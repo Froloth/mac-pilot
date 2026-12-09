@@ -127,6 +127,7 @@ let tools: [[String: Any]] = [
         "expected": s(), "observed": s("Reconcile uncertain effects first."),
         "chain": s("begin, then returned ID; idle expiry 30s."), "end": b("Release chain without actions."),
         "screenshot": b(), "guides": guidesP, "goal": s(),
+        "wait": n("Seconds to wait if another session holds the app or desktop focus, default 15."),
         "verify": p("object", "Sends evidence to OpenAI: {questions,source?:tree|picture,text?}."),
     ], req: ["app"]),
     toolDef("browser", "Browser DOM/JS: tabs → page → click/fill by number. Default apple_events needs JavaScript from Apple Events enabled; extension uses signed-in Chrome, devtools a separate profile; both add await, key and network.", [
@@ -137,6 +138,7 @@ let tools: [[String: Any]] = [
         "filter": s("network URL substring"), "limit": i(),
         "request_id": s("network ID"), "verify": p("object", "Navigation/input: as act.verify."),
         "read": b("click/fill/key/navigate/select_tab: include page delta."), "tree": treeP,
+        "wait": n("Seconds to wait if another session holds this browser engine or focus, default 15."),
     ], req: ["action"]),
     toolDef("decide", "OpenAI Decisions sends app/page/text evidence to OpenAI. Inspect uncalibrated answers before acting.", [
         "questions": p("object", "By ID: {type,instructions,choices?:[{value,description}],levels?:[{label,description}]}; type predicate/choice/score."),
@@ -149,11 +151,12 @@ let tools: [[String: Any]] = [
         "steps": ["type": "array", "items": obj(tutorStepProps.merging(["id": s()]) { a, _ in a }, req: ["title"]), "description": "start: 1-20"],
         "step": i("1-based: goto, update (default current)."), "step_patch": p("object", "update: partial step, same fields as steps items."),
         "timeout": n("wait: 1-120s, default 30."), "since_revision": i("wait: return once revision exceeds this."),
+        "wait": n("start: seconds to wait if another tutor walkthrough is active, default 0."),
         "persist": b("Keep open after the client disconnects."),
     ], req: ["action"]),
 ]
 
-let serverInstructions = "Read with get_app_state before act and use only its latest numbers, coordinates and capture_id; honor refusals, check structuredContent.effect, never automate credentials."
+let serverInstructions = "Read with get_app_state before act and use only its latest numbers, coordinates and capture_id; honor refusals, check structuredContent.effect, never automate credentials. If coordination.waiting reports another session waiting, finish or release chains (act end:true) promptly."
 
 // MARK: - Permissions and JSON-RPC dispatch
 
@@ -175,23 +178,27 @@ let screenRecordingHelp = "No screenshot: Screen Recording is not allowed. Syste
 func noScreenshot(_ other: String) -> String { requestScreenRecording() ? other : screenRecordingHelp }
 
 func callTool(_ name: String, _ args: [String: Any]) -> [String: Any] {
+    let finish: ([String: Any]) -> [String: Any] = { result in
+        guard let sid = currentSession?.activityID.uuidString else { return result }
+        return withCoordinationNotices(result, sessionID: sid)
+    }
     do {
         if ["get_app_state", "act", "decide"].contains(name), let target = args.str("app") {
             try checkProtectedTarget(name: target, bundleID: nil)
         }
-        guard requestAccessibility() else { return textResult(accessibilityHelp, isError: true) }
+        guard requestAccessibility() else { return finish(textResult(accessibilityHelp, isError: true)) }
         switch name {
         case "get_app_state", "act":
-            return try desktopTool(name, args, screenshot: args.bool("screenshot") ?? false, guides: args.bool("guides") ?? false)
+            return finish(try desktopTool(name, args, screenshot: args.bool("screenshot") ?? false, guides: args.bool("guides") ?? false))
         case "browser":
             let readOnly = ["tabs", "page", "screenshot", "network", "response_body", "console", "cookies", "wait"]
             if let c = currentSession, desktopFocusBusy(owner: c), !readOnly.contains(args.str("action") ?? "") {
                 throw ToolError("Desktop focus is held. End the foreground interaction before changing the browser.")
             }
-            return try browserTool(args)
-        case "decide": return try decideTool(args)
+            return finish(try browserTool(args))
+        case "decide": return finish(try decideTool(args))
         // Highlight-only: protected surfaces are labelled (protectedSurface), never blocked, and never operated.
-        case "tutor": return try tutorTool(args)
+        case "tutor": return finish(try tutorTool(args))
         default: throw ToolError("Unknown tool \(name).")
         }
     } catch let e as ToolError {
@@ -200,9 +207,9 @@ func callTool(_ name: String, _ args: [String: Any]) -> [String: Any] {
         let app = args.str("app") ?? "", actions = args.dicts("actions") ?? []
         let safe = e.stale && name == "act" && !app.isEmpty && args.bool("foreground") != true && args["receipt"] == nil && args["chain"] == nil
         let coords = actions.contains { ["click_at", "drag"].contains($0.str("type") ?? "") }
-        return withEffect(textResult(e.message, isError: true), .refused, hint: e.stale ? staleHint : nil,
-                          next: safe ? .getAppState(app: app, screenshot: coords) : nil)
-    } catch { return withEffect(textResult("\(error)", isError: true), .refused) }
+        return finish(withEffect(textResult(e.message, isError: true), .refused, hint: e.stale ? staleHint : nil,
+                                 next: safe ? .getAppState(app: app, screenshot: coords) : nil))
+    } catch { return finish(withEffect(textResult("\(error)", isError: true), .refused)) }
 }
 let staleHint = "Read the window again with get_app_state and use its current numbers, capture_id and coordinates."
 
@@ -240,6 +247,7 @@ for p in [Permission.accessibility, .screenRecording] {
     if let paths = arguments(after: p.rawValue)?.map({ URL(fileURLWithPath: $0) }) { runPermissionGuide(p, app: paths.first, iconApp: paths.dropFirst().first) }
 }
 if cliArgs.contains("--daemon") || (getppid() == 1 && Bundle.main.bundleIdentifier == daemonBundleID) { runDaemon() }
+if cliArgs.contains("--status") { runStatusCommand(json: cliArgs.contains("--json")) }
 if cliArgs.contains("--quit-daemon") { runQuitDaemonCommand() }
 if cliArgs.contains("--update") { runUpdateCommand() }
 runClient()

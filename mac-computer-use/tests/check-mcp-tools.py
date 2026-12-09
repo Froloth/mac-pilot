@@ -79,7 +79,7 @@ def main():
     step = props['steps']['items']
     if step.get('required') != ['title'] or step['properties']['expect']['properties']['kind'].get('enum') != TUTOR_EXPECT_KINDS:
         sys.exit(f'tutor step schema changed: {step}')
-    if set(props) != {'action', 'app', 'window', 'title', 'steps', 'step', 'step_patch', 'timeout', 'since_revision', 'persist'}:
+    if set(props) != {'action', 'app', 'window', 'title', 'steps', 'step', 'step_patch', 'timeout', 'since_revision', 'wait', 'persist'}:
         sys.exit(f'tutor parameters changed: {sorted(props)}')
     size = len(json.dumps(replies[2]['result']['tools'], separators=(',', ':'), ensure_ascii=False))
     print(f'PASS MCP initialize: serverInfo {json.dumps(info, sort_keys=True)}')

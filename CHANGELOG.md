@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased
+## 2.2.0 — 2026-12-09
+
+mac-computer-use 2.2.0.
+
+- `mac-cu` 에이전트 세션 식별(`AgentIdentity`)에 Antigravity, Paseo, Orca 환경 변수와 프로세스 시작 시각 기반 생존 판별(`processStartTime`/`isProcessAlive`)을 추가했다.
+- 자원별 FIFO 사용 대기열(`CoordinationQueue.swift`)을 도입해 여러 프로젝트와 에이전트 세션이 `act`(앱·데스크톱 포커스), 쓰기 `browser`, `tutor start`에서 서로를 막지 않고 순서대로 대기하며 점유 주체 응답에 `coordination.waiting` 협조 알림을 붙인다.
+- 데몬 메뉴 막대와 `mac-cu --status [--json]`에서 연결된 세션별 프로젝트·PID·실행/대기열 상태, 점유 자원, 대기열 순서를 표시(자기 조회 연결 및 미초기화 연결 제외)하고 `포커스 강제 해제`를 제공한다.
+- 한·영 자연어 트리거가 일관되게 매칭되도록 스킬·플러그인 설명을 맞췄다.
 
 ## 2.1.0 — 2026-12-08
 

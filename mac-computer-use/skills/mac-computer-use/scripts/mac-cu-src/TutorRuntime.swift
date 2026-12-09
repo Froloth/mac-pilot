@@ -170,6 +170,7 @@ final class TutorRuntime {
     private let cond = NSCondition()
     private var engine: TutorEngine?
     private weak var owner: AgentSession?
+    private var ownerSessionID: String?
     private var persist = false
     private var app: NSRunningApplication?
     private var windowHint: String?
@@ -238,7 +239,8 @@ final class TutorRuntime {
         _ = try TutorEngine.start(title: args.str("title"), app: name, bundleID: nil, steps: steps)
         try cond.withLock {
             if let e = engine, e.isActive, let o = owner, o !== session {
-                throw ToolError("Another agent session is running a tutor walkthrough. Stop it first (tutor stop from that session or the menu bar).")
+                let pidText = o.identity.map { " (PID \($0.pid))" } ?? ""
+                throw ToolError("Another agent session (\(o.approvalLabel)\(pidText)) is running a tutor walkthrough. Stop it first (tutor stop from that session or the menu bar), or pass wait.")
             }
         }
         let target = try tutorResolveApp(name)
@@ -247,9 +249,12 @@ final class TutorRuntime {
         let pins = try pins(for: engine, app: target)
         stop(event: "agent_stop", closeUI: false)
         cond.withLock {
-            self.engine = engine; self.owner = session; self.persist = args.bool("persist") ?? false
+            self.engine = engine; self.owner = session; self.ownerSessionID = session?.activityID.uuidString; self.persist = args.bool("persist") ?? false
             self.app = target; self.windowHint = args.str("window"); self.pinned = pins
             (windowFrame, targetFrame, windowTitle, appFrontmost, closeScheduled) = (nil, nil, nil, true, false)
+        }
+        if let session {
+            _ = coordination.acquire(resource: .tutor, holder: session.coordinationHolder(tool: "tutor", purpose: appName), waitSeconds: 0)
         }
         DispatchQueue.main.async { self.userOrigin = nil }
         let window = tutorForegroundWindow(pid: target.processIdentifier, hint: args.str("window"))
@@ -315,9 +320,11 @@ final class TutorRuntime {
 
     /// Cancels the session (waking `wait`) and closes the pane and spotlight. Idempotent.
     func stop(event: String, closeUI: Bool = true) {
-        cond.withLock {
+        let holderID = cond.withLock { () -> String? in
             if var e = engine, e.cancel(event: event) { engine = e; cond.broadcast() }
+            let id = ownerSessionID; ownerSessionID = nil; return id
         }
+        if let holderID { coordination.release(resource: .tutor, sessionID: holderID) }
         stopPolling()
         if closeUI { onMain { self.closeWindows() } }
     }
@@ -326,13 +333,23 @@ final class TutorRuntime {
         let owned = cond.withLock { engine?.isActive == true && owner === session && !persist }
         if owned { stop(event: "agent_stop") }
     }
+    func isOwned(by session: AgentSession) -> Bool {
+        cond.withLock { engine?.isActive == true && owner === session }
+    }
     /// Daemon quit: always close.
     func stopAll() { stop(event: "agent_stop") }
 
     private func onMain(_ work: @escaping () -> Void) { Thread.isMainThread ? work() : DispatchQueue.main.async(execute: work) }
 
     private func afterTransition() {
-        let status = cond.withLock { engine?.state.status }
+        let (status, holderID) = cond.withLock { () -> (TutorSessionStatus?, String?) in
+            let st = engine?.state.status
+            if st == .cancelled || st == .completed {
+                let id = ownerSessionID; ownerSessionID = nil; return (st, id)
+            }
+            return (st, nil)
+        }
+        if let holderID { coordination.release(resource: .tutor, sessionID: holderID) }
         switch status {
         case .cancelled?: stopPolling(); onMain { self.closeWindows() }
         case .completed?:

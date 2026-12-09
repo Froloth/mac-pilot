@@ -18,7 +18,7 @@ Plugin 설치 후 설치된 전체 패키지 안의 setup을 실행하고 필요
 
 ## 기능
 
-- [mac-computer-use](mac-computer-use/skills/mac-computer-use/SKILL.md) 2.1.0: Mac 데스크톱 앱 접근성 읽기·조작(`get_app_state`, `act`), 데스크톱 브라우저 DOM·JavaScript(`browser`의 `apple_events`, `extension`, `devtools` 엔진), 선택적 OpenAI 판단(`decide`, `verify`), 사용자가 직접 조작하도록 단계별로 안내하는 튜터(`tutor`).
+- [mac-computer-use](mac-computer-use/skills/mac-computer-use/SKILL.md) 2.2.0: Mac 데스크톱 앱 접근성 읽기·조작(`get_app_state`, `act`), 데스크톱 브라우저 DOM·JavaScript(`browser`의 `apple_events`, `extension`, `devtools` 엔진), 선택적 OpenAI 판단(`decide`, `verify`), 사용자가 직접 조작하도록 단계별로 안내하는 튜터(`tutor`), 다중 에이전트 세션 대기열·협조 알림.
 - OS 보안·시스템 설정·암호·승인 화면, 초점이 있는 보안 입력 필드, 자격 증명 시트에는 입력을 보내지 않습니다.
 - `tutor`는 떠 있는 튜터 창과 클릭이 통과하는 스포트라이트로 조작할 위치를 보여 줍니다. 클릭·입력은 하지 않습니다. 시스템 설정 같은 보호 화면도 강조할 수 있지만, 사용자가 직접 조작합니다. 보안 입력 필드와 자격 증명 시트의 값은 읽지 않습니다.
 - 선택적 OpenAI Decisions 판단·검증: API 키는 Keychain에 저장합니다. 설정의 연결 확인은 합성 텍스트만 전송하며 요청 본문·검증된 응답·시간·오류를 표시합니다. 일반 데스크톱 접근성 조작에는 API 키가 필요하지 않습니다.

@@ -75,27 +75,73 @@ func makeMenuItem(_ title: String, action: Selector? = nil, target: AnyObject? =
     return item
 }
 
-// MARK: - Agent identity (approval labels and the menu bar session list)
+// MARK: - Process liveness and agent identity (approval labels, queue ownership, and the menu bar session list)
+
+func processStartTime(of pid: Int32) -> Double? {
+    guard pid > 0 else { return nil }
+    var info = kinfo_proc()
+    var size = MemoryLayout<kinfo_proc>.stride
+    var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+    guard sysctl(&mib, 4, &info, &size, nil, 0) == 0, size > 0 else { return nil }
+    let tv = info.kp_proc.p_un.__p_starttime
+    let value = Double(tv.tv_sec) + Double(tv.tv_usec) / 1_000_000
+    return value > 0 ? value : nil
+}
+
+func isProcessAlive(pid: Int32, start: Double?) -> Bool {
+    guard pid > 0 else { return true }
+    if kill(pid, 0) != 0 && errno == ESRCH { return false }
+    guard let start, let now = processStartTime(of: pid) else { return true }
+    return abs(now - start) < 0.5
+}
 
 struct AgentIdentity: Equatable {
-    var agent, session: String, project = "", thread = "", pid: Int32
+    var agent, session: String, project = "", thread = "", pid: Int32, processStart: Double? = nil
     var label: String { project.isEmpty ? agent : "\(agent) · \(project)" }
-    var json: [String: Any] { ["agent": agent, "session": session, "project": project, "thread": thread, "pid": Int(pid)] }
-    init(agent: String, session: String, project: String = "", thread: String = "", pid: Int32) {
-        (self.agent, self.session, self.project, self.thread, self.pid) = (agent, session, project, thread, pid)
+    var json: [String: Any] {
+        var o: [String: Any] = ["agent": agent, "session": session, "project": project, "thread": thread, "pid": Int(pid)]
+        if let processStart { o["processStart"] = processStart }
+        return o
+    }
+    init(agent: String, session: String, project: String = "", thread: String = "", pid: Int32, processStart: Double? = nil) {
+        (self.agent, self.session, self.project, self.thread, self.pid, self.processStart) = (agent, session, project, thread, pid, processStart)
     }
     init?(json: [String: Any]) {
         guard let session = json["session"] as? String, !session.isEmpty, let pid = (json["pid"] as? NSNumber)?.int32Value, pid > 0 else { return nil }
         self.init(agent: json["agent"] as? String ?? "?", session: session, project: json["project"] as? String ?? "",
-                  thread: json["thread"] as? String ?? "", pid: pid)
+                  thread: json["thread"] as? String ?? "", pid: pid, processStart: (json["processStart"] as? NSNumber)?.doubleValue)
     }
     static func detect(environment env: [String: String], directory: String, parent: Int32, fallbackAgent: String? = nil) -> AgentIdentity {
-        let claude = env["CLAUDECODE"] != nil || env.keys.contains { $0.hasPrefix("CLAUDE_CODE_") }, codex = env.keys.contains { $0.hasPrefix("CODEX_") }
-        let session = ["CLAUDE_CODE_HOST_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "CODEX_SESSION_ID", "CODEX_THREAD_ID"]
-            .lazy.compactMap { env[$0] }.first { !$0.isEmpty } ?? "pid \(parent)"
-        return AgentIdentity(agent: claude ? "Claude Code" : codex ? "Codex" : fallbackAgent ?? "terminal", session: session,
-                             project: agentProjectName(env["CLAUDE_PROJECT_DIR"] ?? directory),
-                             thread: env["T3CODE_THREAD_ID"] ?? "", pid: Int32(env["CLAUDE_PID"] ?? "") ?? parent)
+        func has(_ prefixes: String...) -> Bool { env.keys.contains { key in prefixes.contains { key.hasPrefix($0) } } }
+        func first(_ keys: String...) -> String? { keys.lazy.compactMap { env[$0] }.first { !$0.isEmpty } }
+
+        var detectedAgent: String?
+        var session: String?
+        if env["CLAUDECODE"] != nil || has("CLAUDE_CODE_") {
+            detectedAgent = "Claude Code"
+            session = first("CLAUDE_CODE_HOST_SESSION_ID", "CLAUDE_CODE_SESSION_ID")
+        } else if has("CODEX_") {
+            detectedAgent = "Codex"
+            session = first("CODEX_SESSION_ID", "CODEX_THREAD_ID")
+        } else if has("ANTIGRAVITY_", "AGY_") {
+            detectedAgent = "Antigravity"
+            session = first("ANTIGRAVITY_SESSION_ID", "AGY_SESSION_ID")
+        }
+        if let paseo = first("PASEO_AGENT_ID") {
+            detectedAgent = detectedAgent.map { "\($0) via Paseo" } ?? "Paseo"
+            session = paseo
+        } else if let orca = first("ORCA_AGENT_ID", "ORCA_SESSION_ID") {
+            detectedAgent = detectedAgent ?? "Orca"
+            session = session ?? orca
+        }
+        let pid = Int32(env["CLAUDE_PID"] ?? "") ?? parent
+        let resolvedDir = first("CLAUDE_PROJECT_DIR", "PASEO_AGENT_CWD", "ORCA_WORKTREE") ?? directory
+        return AgentIdentity(agent: detectedAgent ?? fallbackAgent ?? "terminal",
+                             session: session ?? "pid \(parent)",
+                             project: agentProjectName(resolvedDir),
+                             thread: env["T3CODE_THREAD_ID"] ?? "",
+                             pid: pid,
+                             processStart: processStartTime(of: pid))
     }
 }
 func agentProjectName(_ directory: String) -> String {
@@ -108,9 +154,12 @@ func agentProjectName(_ directory: String) -> String {
     return start.path == "/" || start.path == home ? "" : start.lastPathComponent
 }
 func agentIdentity(hello: [String: Any], agent: String, peer: Int32, parent: (Int32) -> Int32 = parentProcess) -> AgentIdentity {
-    if let sent = (hello["identity"] as? [String: Any]).flatMap(AgentIdentity.init(json:)) { return sent }
+    if var sent = (hello["identity"] as? [String: Any]).flatMap(AgentIdentity.init(json:)) {
+        if sent.processStart == nil { sent.processStart = processStartTime(of: sent.pid) }
+        return sent
+    }
     let started = parent(peer), pid = started > 1 ? started : peer
-    return AgentIdentity(agent: agent, session: "pid \(pid)", pid: pid)
+    return AgentIdentity(agent: agent, session: "pid \(pid)", pid: pid, processStart: processStartTime(of: pid))
 }
 func parentProcess(of pid: Int32) -> Int32 {
     var info = kinfo_proc(), size = MemoryLayout<kinfo_proc>.stride, name: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
