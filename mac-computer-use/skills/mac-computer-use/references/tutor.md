@@ -44,7 +44,7 @@ The pane's controls stay with the user: `이전` (⌘←), `다시 확인` (⌘R
 ## Safety
 
 - Read-only and highlight-only. `tutor` performs no input, no AX writes and no AX actions except raising the target window; activation uses `NSRunningApplication`.
-- Protected surfaces are allowed for guidance only: `protectedSurface:true`, status `🛡 보호 화면 · 직접 조작`. They stay blocked for `get_app_state`, `act` and `decide`.
+- Protected surfaces are allowed for guidance only: `protectedSurface:true`, status `🛡 보호 화면 · 직접 조작`. They stay blocked for `get_app_state` and `act`.
 - Secure text fields and anything inside a credential sheet are never value-read: only role, subrole, labels, identifier and frame. `value_equals` there is refused; ask the user to confirm and use `next`.
-- Responses carry step state, resolution, frames and the protected flag, never field values or screenshots. Do not send protected-app content to `decide`.
+- Responses carry step state, resolution, frames and the protected flag, never field values or screenshots.
 - One walkthrough at a time; another session's active walkthrough must be stopped first.

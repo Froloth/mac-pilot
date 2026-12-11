@@ -1,7 +1,7 @@
 # Setup, permissions, modes, troubleshooting
 
 ## Install
-Tools present (`get_app_state`, `act`, `browser`, `decide`; Claude Code `mcp__mac-cu__*`, Codex `mcp__mac_cu__*`) → skip. Otherwise, with `<SKILL_DIR>` = folder of SKILL.md and `<AGENT>` = `claude` or `codex`:
+Tools present (`get_app_state`, `act`, `browser`, `tutor`; Claude Code `mcp__mac-cu__*`, Codex `mcp__mac_cu__*`) → skip. Otherwise, with `<SKILL_DIR>` = folder of SKILL.md and `<AGENT>` = `claude` or `codex`:
 
 ```bash
 python3 "<SKILL_DIR>/scripts/setup.py" --agent <AGENT>
@@ -9,10 +9,10 @@ python3 "<SKILL_DIR>/scripts/setup.py" --agent <AGENT>
 
 Builds `mac-cu.app` (`~/Library/Application Support/mac-cu`, signed with the user's Apple Development identity if present) and the focus glow with `swiftc`; registers `mac-cu`. Claude Code: also checks the server connects and adds glow hooks. Codex: writes `~/.codex/config.toml`; if the sandbox blocks it, ask to run outside the sandbox. Then the user restarts the agent (Claude Code: close/reopen; Codex: new chat); MCP tools load at startup. On failure show its message (it names what is missing).
 
-mac-cu is one menu bar app for all sessions: first call starts it; it stays until the user quits it. Menu: version, settings, sessions and current work, permissions, modes, manual update guidance. It has no Dock icon. After a plugin update the next call quits the old app and starts the new one. Updates are manual: update the plugin via its host, rerun the installed `scripts/setup.py`, start a new session.
+mac-cu is one menu bar app for all sessions: first call starts it; it stays until the user quits it. Menu: version, sessions and current work, permissions, modes, manual update guidance. It has no Dock icon. After a plugin update the next call quits the old app and starts the new one. Updates are manual: update the plugin via its host, rerun the installed `scripts/setup.py`, start a new session.
 
 ## Permissions
-mac-cu.app itself (not the agent's host app) needs **Accessibility** (apps) and **Screen Recording** (window `screenshot`, decide `picture`). `browser` with `extension`/`devtools` and `decide` with `tree`/`text` need neither. When missing, mac-cu asks macOS, opens System Settings and shows a panel with the mac-cu icon: the user drags it into the list. Recheck + show guides (no build): `python3 "<SKILL_DIR>/scripts/setup.py" --permissions`. The menu shows both and opens the guide. After enabling Screen Recording macOS may ask to quit/reopen mac-cu: user quits it in the menu bar; next call restarts it.
+mac-cu.app itself (not the agent's host app) needs **Accessibility** (apps) and **Screen Recording** (window `screenshot`). `browser` with `extension`/`devtools` needs neither. When missing, mac-cu asks macOS, opens System Settings and shows a panel with the mac-cu icon: the user drags it into the list. Recheck + show guides (no build): `python3 "<SKILL_DIR>/scripts/setup.py" --permissions`. The menu shows both and opens the guide. After enabling Screen Recording macOS may ask to quit/reopen mac-cu: user quits it in the menu bar; next call restarts it.
 
 ## Approval
 First use of an app per session (browsers and devtools Chrome too) shows mac-cu's own dialog *Allow mac-cu to use "App"?* (any client). Holds until session end. Denied or no answer in 3 min → stop and tell the user; no workaround. **Always Allow** writes `~/Library/Application Support/mac-cu/always-allow.txt` (kept across updates). Apps in it or in `always-allow.txt` in the skill folder (one name/bundle ID per line) are not asked.
@@ -34,7 +34,7 @@ Change only when the user asks. mac-cu reads modes on each call (no restart); st
 | | `steps` | Also goal and current step in a box at the window bottom and preview title, 6 s after last step. Add `goal` to `act`. Typed text shows only length; `wait` not counted. |
 | | `off` | No glow, pointer, preview. |
 
-`show` needs Claude Code (Codex: no glow). `browser` and `decide` ignore modes. Claude Code: band above the prompt shows modes and last call; `/mac-cu-modes` moves it to a pane with buttons.
+`show` needs Claude Code (Codex: no glow). `browser` ignores modes. Claude Code: band above the prompt shows modes and last call; `/mac-cu-modes` moves it to a pane with buttons.
 
 ## Several agents
 - One `mac-cu` process per agent session; calls in a session (subagents too) run one at a time.
@@ -55,7 +55,6 @@ Change only when the user asks. mac-cu reads modes on each call (no restart); st
 | "The mac-cu Chrome extension does not answer" | Not installed/off, or Chrome uses another profile. Not in chrome://extensions = never loaded: Developer mode > Load unpacked; in the dialog cmd+shift+G and paste `~/Library/Application Support/mac-cu/chrome-extension` (hidden). After a plugin update: rerun setup, reload mac-cu in chrome://extensions, restart agent. |
 | "did not answer the approval request" | Dialog may be behind windows. Tell the user; retry when asked. |
 | Approval dialog every session | User picks Always Allow. |
-| decide fails | [verify-decide.md](verify-decide.md). |
 | No glow | Codex has none. Claude Code: hooks missing or point to an old skill folder: rerun setup. |
 | A click does nothing / keys do nothing | [apps.md](apps.md) notes. |
 | Simulator, iPhone, iPad, Apple Watch, Apple TV or Vision Pro task | Not handled by mac-cu 2.0.0 or later. mac-cu 2.3.0 starts GestureHub and refuses with a `gesturehub` `next_call` (`device list` for Simulator, `physical list` for real devices); continue with the GestureHub MCP server. Not installed: install `Froloth/GestureHub`. |

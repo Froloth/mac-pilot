@@ -109,19 +109,6 @@ final class Session {
     var elementByID: [Int: AXUIElement] = [:], nextElementID = 0, numberedWindow: AXUIElement?
     /// The canonical tree last shown to each MCP client; act sends changes against that client's baseline.
     var lastRenderedByClient: [UUID: (window: AXUIElement?, lines: [RenderedLine])] = [:]
-    struct NumberingState {
-        let elementByID: [Int: AXUIElement], nextElementID: Int, numberedWindow: AXUIElement?
-        let lastRenderedByClient: [UUID: (window: AXUIElement?, lines: [RenderedLine])]
-        let stateRevision: UUID, stateWindow: AXUIElement?, stateBounds: CGRect?
-    }
-    func saveNumbering() -> NumberingState {
-        NumberingState(elementByID: elementByID, nextElementID: nextElementID, numberedWindow: numberedWindow,
-                       lastRenderedByClient: lastRenderedByClient, stateRevision: stateRevision, stateWindow: stateWindow, stateBounds: stateBounds)
-    }
-    func restoreNumbering(_ saved: NumberingState) {
-        (elementByID, nextElementID, numberedWindow, lastRenderedByClient) = (saved.elementByID, saved.nextElementID, saved.numberedWindow, saved.lastRenderedByClient)
-        (stateRevision, stateWindow, stateBounds) = (saved.stateRevision, saved.stateWindow, saved.stateBounds)
-    }
     var elements: [AXUIElement] {
         get { (0..<((elementByID.keys.max() ?? -1) + 1)).map { elementByID[$0] ?? missingElement } }
         set {
@@ -604,35 +591,8 @@ private func activateApp(_ app: NSRunningApplication, root: AXUIElement, pid: pi
 func bringToFront(_ s: Session, window: AXUIElement?) {
     if let window { axPerform(window, kAXRaiseAction) }; activateApp(s.app, root: s.root, pid: s.pid); usleep(300_000)
 }
-private func plainTree(_ s: Session) -> String? {
-    let saved = s.saveNumbering(); defer { s.restoreNumbering(saved) }
-    return try? state(of: s, screenshot: false)[0]["text"] as? String
-}
-
-private func verifiedText(_ verify: [String: Any], tree: String, before: String?, session: Session, window: AXUIElement, decorated: Bool) -> String {
-    let header = windowHeader(window, session)
-    if (decorated ? plainTree(session) ?? tree : tree) == before {
-        return "\(header)\nNo change: the window is the same as before these actions (checked without a decision model)."
-    }
-    if tree.count < shortTree { return "Verify skipped: the tree is short.\n\n" + tree }
-    do {
-        let input = try windowState(source: verify.str("source") ?? "tree", tree: { tree },
-                                    picture: { capture(session: session, window: window) }, text: verify.str("text"))
-        let answers = try askDecide(questions: try decideQuestions(verify["questions"]), state: input.state,
-                                    zone: input.zone, lossy: input.lossy, model: verify.str("model"))
-        let lines = answers.map(\.line).joined(separator: "\n")
-        let front = tree.split(separator: "\n").first { $0.hasPrefix("0 ") }.map { "Front: \($0)\n" } ?? ""
-        return answers.allSatisfy(\.sure)
-            ? "\(header)\n\(front)Verify:\n\(lines)\nThe tree is not shown. Call get_app_state before you use element numbers."
-            : "Verify:\n\(lines)\nNot sure: the tree follows.\n\n" + tree
-    } catch {
-        let reason = (error as? ToolError)?.message ?? (error as? DecisionServiceError)?.message ?? "The decision request could not be completed."
-        return "Verify failed: \(reason)\n\n" + tree
-    }
-}
-
 func act(_ actions: [[String: Any]], session: Session, foreground asked: Bool, screenshot: Bool, guides: Bool = false,
-         verify: [String: Any]? = nil, goal: String? = nil, chain: String? = nil,
+         goal: String? = nil, chain: String? = nil,
          inputMode: String = modes()["input"] ?? "auto", admission: DesktopAttempt? = nil, fullTree: Bool = false) throws -> [String: Any] {
     try axCheck(session.pid != getpid(),
                 "act does not operate mac-cu's own windows (it would stop mac-cu).")
@@ -642,7 +602,7 @@ func act(_ actions: [[String: Any]], session: Session, foreground asked: Bool, s
     try guardDesktopAct(chain, session: session, owner: client)
     let foreground = asked || inputMode == "foreground" || chain != nil || desktopHold?.popover != nil
     let steps = modes()["show"] == "steps", pid = session.pid
-    let previous = frontmostPID().flatMap(NSRunningApplication.init(processIdentifier:)), before = verify == nil ? nil : plainTree(session)
+    let previous = frontmostPID().flatMap(NSRunningApplication.init(processIdentifier:))
     let held = try foreground ? acquireDesktopFocus(session: session, owner: client, chain: chain, action: actions.first, admission: admission) : nil
     var log: [String] = [], failed: String?, completed = 0, returned = false, failedStale = false, failedChanged = false
     realDesktopInput = held; defer { realDesktopInput = nil; if !returned, let held { closeDesktopFocus(held) } }
@@ -673,19 +633,14 @@ func act(_ actions: [[String: Any]], session: Session, foreground asked: Bool, s
         }
     }
     var content: [[String: Any]]
-    // verify compares and may show the full tree or hide it when sure; clear this client's delta base so the next act never diffs against a pre-verify tree.
-    if verify != nil, let clientID = currentSession?.activityID { session.lastRenderedByClient.removeValue(forKey: clientID) }
     var captureID: String?
     do {
-        content = try state(of: session, screenshot: screenshot, guides: guides, delta: verify == nil && !fullTree, commit: verify == nil)
+        content = try state(of: session, screenshot: screenshot, guides: guides, delta: !fullTree, commit: true)
         captureID = session.issuedCaptureID
     } catch {
         failed = failed ?? "Could not read the resulting state: \(error)"
         if let held { closeDesktopFocus(held) }
         content = [["type": "text", "text": "Inspect state before repeating any actions."]]
-    }
-    if let verify, failed == nil, let window = frontWindow(of: session) {
-        content[0]["text"] = verifiedText(verify, tree: content[0].str("text") ?? "", before: before, session: session, window: window, decorated: screenshot || guides)
     }
     var details: [String: Any] = ["completed": completed]
     if let captureID { details["capture_id"] = captureID }

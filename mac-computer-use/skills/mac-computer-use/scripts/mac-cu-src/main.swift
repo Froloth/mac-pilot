@@ -128,7 +128,6 @@ let tools: [[String: Any]] = [
         "chain": s("begin, then returned ID; idle expiry 30s."), "end": b("Release chain without actions."),
         "screenshot": b(), "guides": guidesP, "goal": s(),
         "wait": n("Seconds to wait if another session holds the app or desktop focus, default 15."),
-        "verify": p("object", "Sends evidence to OpenAI: {questions,source?:tree|picture,text?}."),
     ], req: ["app"]),
     toolDef("browser", "Browser DOM/JS: tabs → page → click/fill by number. Default apple_events needs JavaScript from Apple Events enabled; extension uses signed-in Chrome, devtools a separate profile; both add await, key and network.", [
         "action": s(e: ["tabs", "open", "navigate", "select_tab", "close_tab", "back", "forward", "reload", "page", "click", "fill", "key", "wait", "js", "screenshot", "network", "response_body", "console", "cookies", "quit"]),
@@ -136,15 +135,10 @@ let tools: [[String: Any]] = [
         "tab": s(), "element": i(), "key": s(), "code": s(), "selector": s(),
         "seconds": n("wait: 10s, max 30."), "text_limit": i("page: 4000 chars default"),
         "filter": s("network URL substring"), "limit": i(),
-        "request_id": s("network ID"), "verify": p("object", "Navigation/input: as act.verify."),
+        "request_id": s("network ID"),
         "read": b("click/fill/key/navigate/select_tab: include page delta."), "tree": treeP,
         "wait": n("Seconds to wait if another session holds this browser engine or focus, default 15."),
     ], req: ["action"]),
-    toolDef("decide", "OpenAI Decisions sends app/page/text evidence to OpenAI. Inspect uncalibrated answers before acting.", [
-        "questions": p("object", "By ID: {type,instructions,choices?:[{value,description}],levels?:[{label,description}]}; type predicate/choice/score."),
-        "app": s(), "page": s(e: engines), "browser": s(), "source": s(e: ["picture", "tree"]),
-        "text": s(), "model": s(), "pick": s("Goal instead of questions: element/none/unknown"),
-    ]),
     toolDef("tutor", "Coach the user through steps they perform: pane + click-through spotlight on the target control; never clicks, types or reads secure values. Protected apps allowed (user acts). wait returns when the user advances or the expectation is met.", [
         "action": s(e: ["start", "update", "status", "wait", "next", "prev", "goto", "focus", "stop"]),
         "app": s("Name/bundle ID (start)."), "window": s("Window title substring."), "title": s(),
@@ -183,7 +177,7 @@ func callTool(_ name: String, _ args: [String: Any]) -> [String: Any] {
         return withCoordinationNotices(result, sessionID: sid)
     }
     do {
-        if ["get_app_state", "act", "decide"].contains(name), let target = args.str("app") {
+        if ["get_app_state", "act"].contains(name), let target = args.str("app") {
             try checkProtectedTarget(name: target, bundleID: nil)
             if let handOff = gestureHubHandOff(target: target) { return finish(handOff) }
         }
@@ -197,7 +191,6 @@ func callTool(_ name: String, _ args: [String: Any]) -> [String: Any] {
                 throw ToolError("Desktop focus is held. End the foreground interaction before changing the browser.")
             }
             return finish(try browserTool(args))
-        case "decide": return finish(try decideTool(args))
         // Highlight-only: protected surfaces are labelled (protectedSurface), never blocked, and never operated.
         case "tutor": return finish(try tutorTool(args))
         default: throw ToolError("Unknown tool \(name).")
@@ -242,7 +235,6 @@ if let settings = arguments(after: "--mode") { runModeCommand(Array(settings)) }
 if cliArgs.contains("--request-accessibility") { print(requestAccessibility() ? "The accessibility API is allowed." : accessibilityHelp); exit(0) }
 if cliArgs.contains("--request-screen-recording") { print(requestScreenRecording() ? "Screen Recording is allowed." : screenRecordingHelp); exit(0) }
 if CommandLine.arguments.contains("--check-screen-recording") { exit(CGPreflightScreenCaptureAccess() ? 0 : 1) }
-if let r = arguments(after: "--pick-request"), r.count >= 2 { printPickRequest(treeFile: r[r.startIndex], goal: r[r.startIndex + 1]) }
 if let r = arguments(after: "--approve"), let name = r.first { runApprovalDialog(name: name, bundleID: r.dropFirst().first) }
 for p in [Permission.accessibility, .screenRecording] {
     if let paths = arguments(after: p.rawValue)?.map({ URL(fileURLWithPath: $0) }) { runPermissionGuide(p, app: paths.first, iconApp: paths.dropFirst().first) }

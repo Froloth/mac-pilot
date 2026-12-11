@@ -5,7 +5,7 @@ let supportFolder = savedAllowList.deletingLastPathComponent()
 let daemonSocket = supportFolder.appendingPathComponent("daemon.sock")
 let daemonBundle = supportFolder.appendingPathComponent("mac-cu.app")
 let daemonBundleID = "com.kakao.mac-cu"
-let toolNames = ["act": "앱 조작", "get_app_state": "창 읽기", "browser": "브라우저", "decide": "판단", "tutor": "튜터"]
+let toolNames = ["act": "앱 조작", "get_app_state": "창 읽기", "browser": "브라우저", "tutor": "튜터"]
 
 func isNewer(_ a: String, than b: String) -> Bool {
     let parts = { (s: String) in s.split(separator: ".").map { Int($0) ?? 0 } }
@@ -28,7 +28,7 @@ final class AgentSession: AppApprovalSession {
     let activityID = UUID(), fd: Int32, connectedAt = Date()
     let dispatchQueue = DispatchQueue(label: "mac-cu.session")
     var lastEndedDesktopChain: (id: String, app: NSRunningApplication)?
-    var agent = "?", version = "", identity: AgentIdentity?, env: [String: String] = [:], approvedApps: Set<String> = []
+    var agent = "?", version = "", identity: AgentIdentity?, approvedApps: Set<String> = []
     var remoteLeases: [String: RemoteAppLease] = [:] // Owned by handleQueue, like approvedApps.
     var approvalLabel: String { identity?.label ?? "mac-cu · \(activityID.uuidString)" }
     var current: (tool: String, target: String, started: Date)?
@@ -270,7 +270,6 @@ func serve(_ fd: Int32, host: String?) {
             conn.agent = msg.str("agent") ?? "?"; conn.version = msg.str("version") ?? ""
             let id = agentIdentity(hello: msg, agent: conn.agent, peer: peerProcess(of: fd))
             connectionsLock.withLock { conn.identity = id }
-            conn.env = (msg["env"] as? [String: String] ?? [:]).filter { DecisionSettings.environmentNames.contains($0.key) }
             conn.write(["mac-cu": "hello", "version": bundleVersion])
             DispatchQueue.main.async { menuBar?.refreshStatus() }
         case "status":
@@ -390,8 +389,6 @@ final class MenuBar: NSObject, NSMenuDelegate, NSApplicationDelegate, NSMenuItem
         super.init()
         showBusy(false); item.menu = menu; menu.delegate = self
         let main = NSMenu(), appMenu = NSMenu(), edit = NSMenu(title: "편집")
-        add(appMenu, "설정…", key: ",") { DecisionSettingsWindow.shared.show() }
-        appMenu.addItem(.separator())
         add(appMenu, "mac-cu 종료", key: "q") { quitDaemon() }
         for (title, sel, key) in [("실행 취소", "undo:", "z"), ("다시 실행", "redo:", "Z"), ("오려두기", "cut:", "x"),
                                   ("복사", "copy:", "c"), ("붙여넣기", "paste:", "v"), ("모두 선택", "selectAll:", "a")] {
@@ -451,7 +448,6 @@ final class MenuBar: NSObject, NSMenuDelegate, NSApplicationDelegate, NSMenuItem
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         addLabels(menu, ["mac-cu \(bundleVersion)"])
-        add(menu, "설정…", key: ",") { DecisionSettingsWindow.shared.show() }
         menu.addItem(.separator())
         let sessions = connectionsLock.withLock {
             connections.map { ($0.identity?.label ?? $0.agent, $0.identity?.pid ?? 0, $0.current, $0.queuedState) }
@@ -559,9 +555,8 @@ func runClient() -> Never {
     let installedPath = daemonBundle.appendingPathComponent("Contents/MacOS/mac-cu").path
     let startedFromInstallation = executablePath(of: getpid()) == installedPath, apps = parentApps()
     let agent = (apps.first(where: hasIcon) ?? apps.first).map { $0.deletingPathExtension().lastPathComponent } ?? "terminal"
-    let env = ProcessInfo.processInfo.environment.filter { DecisionSettings.environmentNames.contains($0.key) }
     let identity = AgentIdentity.detect(environment: ProcessInfo.processInfo.environment, directory: FileManager.default.currentDirectoryPath, parent: getppid(), fallbackAgent: agent)
-    let hello: [String: Any] = ["mac-cu": "hello", "version": bundleVersion, "agent": agent, "env": env, "identity": identity.json]
+    let hello: [String: Any] = ["mac-cu": "hello", "version": bundleVersion, "agent": agent, "identity": identity.json]
     let lock = NSLock(); var sock: Int32?, pending: [Int32: [String: Any]] = [:]
     func key(_ id: Any) -> String { (id is String ? "s" : "n") + "\(id)" }
     func connection() -> Int32? {

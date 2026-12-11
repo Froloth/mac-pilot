@@ -155,12 +155,12 @@ private let consoleHook = """
         if (window.__mcuLog.length > 300) window.__mcuLog.shift(); } catch (e) {} return o.apply(this, a); }; }
       addEventListener('error', e => window.__mcuLog.push('exception: ' + e.message)); }
     """
-private func pageScript(textLimit: Int, mark: Bool = true) -> String {
+private func pageScript(textLimit: Int) -> String {
     """
-    (() => { const mark = \(mark), out = [], clean = s => String(s || '').replace(/\\s+/g, ' ').trim().slice(0, 80);
+    (() => { const out = [], clean = s => String(s || '').replace(/\\s+/g, ' ').trim().slice(0, 80);
       const sel = 'a[href],button,input,select,textarea,summary,[role=button],[role=link],[role=checkbox],[role=radio],[role=tab],[role=menuitem],[role=option],[role=switch],[role=textbox],[contenteditable=""],[contenteditable=true],[onclick]';
       let state = window.__mcuPage;
-      if (mark && !state) {
+      if (!state) {
         document.querySelectorAll('[data-mcu]').forEach(e => e.removeAttribute('data-mcu'));
         state = window.__mcuPage = {id: crypto.getRandomValues(new Uint32Array(4)).join('.'), ids: new WeakMap(), marked: new Map()};
         window.__mcuNextId = 0;
@@ -178,11 +178,9 @@ private func pageScript(textLimit: Int, mark: Bool = true) -> String {
       }
       const selected = onScreen.concat(offScreen.slice(0, 500 - onScreen.length));
       for (const {el, visible} of selected.sort((a, b) => a.order - b.order)) {
-        const n = state?.ids.get(el) ?? next++;
-        if (mark) {
-          state.ids.set(el, n); marked.set(n, el);
-          if (el.getAttribute('data-mcu') !== String(n)) el.setAttribute('data-mcu', n);
-        }
+        const n = state.ids.get(el) ?? next++;
+        state.ids.set(el, n); marked.set(n, el);
+        if (el.getAttribute('data-mcu') !== String(n)) el.setAttribute('data-mcu', n);
         const field = el.matches('textarea,select') || (el.tagName === 'INPUT' && !/^(submit|button|reset|image|checkbox|radio)$/.test(el.type));
         const label = clean(el.getAttribute('aria-label') || (field ? '' : el.innerText || el.value) || el.title || el.alt);
         const value = el.tagName === 'SELECT' ? el.selectedOptions[0]?.text : el.value;
@@ -192,17 +190,15 @@ private func pageScript(textLimit: Int, mark: Bool = true) -> String {
         if (el.placeholder) line += ' placeholder="' + clean(el.placeholder) + '"'; if (el.href) line += ' href=' + String(el.href).slice(0, 120);
         if (el.checked) line += ' checked'; if (el.disabled) line += ' disabled'; if (!visible) line += ' offscreen';
         out.push(line); }
-      if (mark) {
-        for (const [id, el] of state.marked) if (!marked.has(id)) el.removeAttribute('data-mcu');
-        state.marked = marked;
-        window.__mcuNextId = next;
-      }
+      for (const [id, el] of state.marked) if (!marked.has(id)) el.removeAttribute('data-mcu');
+      state.marked = marked;
+      window.__mcuNextId = next;
       const text = (document.body ? document.body.innerText : '').replace(/\\n{3,}/g, '\\n\\n');
       let hash = 0x811c9dc5, secondHash = 5381;
-      if (mark) for (let i = 0; i < text.length; i++) {
+      for (let i = 0; i < text.length; i++) {
         const c = text.charCodeAt(i); hash = Math.imul(hash ^ c, 0x01000193); secondHash = Math.imul(secondHash, 33) ^ c;
       }
-      return {documentID: state?.id, title: document.title, url: location.href, ready: document.readyState,
+      return {documentID: state.id, title: document.title, url: location.href, ready: document.readyState,
               elements: out, total, truncated: total > out.length, text: text.slice(0, \(textLimit)), textLength: text.length, textHash: hash + ':' + secondHash};
     })()
     """
@@ -681,7 +677,7 @@ private final class ChromeExtension: CDPEngine {
     }
 }
 
-// MARK: - Tool, decide, and verify
+// MARK: - Tool
 
 func browserEngine(_ name: String?, browser: String?, profile: String? = nil, action: String = "page") throws -> BrowserEngine {
     switch name ?? "apple_events" {
@@ -731,7 +727,7 @@ private struct BrowserPage {
 }
 
 private struct BrowserPageKey: Hashable { let owner: UUID, engine: String, documentID: String }
-// Only pages returned by the tool advance the delta baseline. Decide and verify use full reads.
+// Only pages returned by the tool advance the delta baseline.
 private let browserPageLock = NSLock()
 private var browserPages: [BrowserPageKey: BrowserPage] = [:]
 private var browserPageOrder: [BrowserPageKey] = []
@@ -751,16 +747,14 @@ private func browserPageResponse(_ engine: BrowserEngine, args: [String: Any]) t
     }
 }
 
-func readPage(_ engine: BrowserEngine, textLimit: Int = 4000, mark: Bool = true) throws -> (text: String, elements: [String]) {
-    let page = BrowserPage(try engine.evaluate(pageScript(textLimit: textLimit, mark: mark)) as? [String: Any] ?? [:])
+func readPage(_ engine: BrowserEngine, textLimit: Int = 4000) throws -> (text: String, elements: [String]) {
+    let page = BrowserPage(try engine.evaluate(pageScript(textLimit: textLimit)) as? [String: Any] ?? [:])
     return (page.fullPage, page.elements)
 }
 func browserTool(_ args: [String: Any]) throws -> [String: Any] {
     guard let requestedAction = args.str("action") else { throw ToolError("browser needs \"action\".") }
     let action = requestedAction == "select" ? "select_tab" : requestedAction
     let engine = try browserEngine(args.str("engine"), browser: args.str("browser"), profile: args.str("profile"), action: action)
-    let verify = Set(["open", "navigate", "select_tab", "back", "forward", "reload", "click", "fill", "key"]).contains(action) ? args.dict("verify") : nil
-    let before = verify == nil ? nil : try? readPage(engine, mark: false).text
     func req(_ k: String) throws -> String {
         if let v = args.str(k), !v.isEmpty { return v }
         if let v = args[k] as? NSNumber { return v.stringValue }
@@ -792,16 +786,6 @@ func browserTool(_ args: [String: Any]) throws -> [String: Any] {
     case "quit": try engine.quit(); text = "Closed the devtools Chrome."
     default: throw ToolError("Unknown browser action \"\(action)\".")
     }
-    if let verify {
-        if let owner = currentSession?.activityID {
-            let eng = args.str("engine") ?? "apple_events"
-            browserPageLock.withLock {
-                browserPageOrder.removeAll { $0.owner == owner && $0.engine == eng }
-                browserPages = browserPages.filter { !($0.key.owner == owner && $0.key.engine == eng) }
-            }
-        }
-        text += "\n\n" + verifyPage(engine, verify, before: before)
-    }
     if args.bool("read") == true, ["click", "fill", "key", "navigate", "select_tab"].contains(action) {
         do { text += "\n\n" + (try browserPageResponse(engine, args: args)) }
         catch { text += "\n\nPage read failed: " + ((error as? ToolError)?.message ?? error.localizedDescription) }
@@ -812,45 +796,4 @@ func browserTool(_ args: [String: Any]) throws -> [String: Any] {
     }
     guard let image else { return textResult(text) }
     return ["content": [["type": "text", "text": text], ["type": "image", "data": image, "mimeType": "image/jpeg"]]]
-}
-
-let pageIntro = "A web page: its visible interactive elements (number, tag[type], role=, \"label\", href=, flags), then its text."
-private let decideRoles = [
-    "a": "Link", "button": "Button", "textarea": "TextArea", "select": "PopUpButton", "summary": "DisclosureTriangle",
-    "input[text]": "TextField", "input[search]": "SearchField", "input[email]": "TextField", "input[password]": "TextField",
-    "input[number]": "TextField", "input[tel]": "TextField", "input[url]": "TextField", "input[checkbox]": "CheckBox",
-    "input[radio]": "RadioButton", "input[submit]": "Button", "input[button]": "Button", "input[reset]": "Button",
-]
-func pageForDecide(_ page: String) -> String {
-    guard let textStart = page.range(of: "\n\nText") else { return page }
-    let lines = page[..<textStart.lowerBound].split(separator: "\n", omittingEmptySubsequences: false).map { line -> String in
-        let parts = line.split(separator: " ", maxSplits: 2).map(String.init)
-        guard parts.count >= 2, Int(parts[0]) != nil,
-              let role = decideRoles[parts[1]] ?? decideRoles[String(parts[1].prefix { $0 != "[" })] else { return String(line) }
-        var rest = parts.count > 2 ? " " + parts[2] : ""
-        if !rest.hasPrefix(" \""), !rest.hasPrefix(" role="), let r = rest.range(of: #" placeholder="[^"]*""#, options: .regularExpression) {
-            let ph = rest[r].dropFirst(" placeholder=".count); rest.removeSubrange(r); rest = " " + ph + rest
-        }
-        return "\(parts[0]) \(role)\(rest)"
-    }
-    return lines.joined(separator: "\n") + page[textStart.lowerBound...]
-}
-func decidePage(_ engine: BrowserEngine, page: String, questions: Any?, source: String?, text: String?, model: String?) throws -> [DecideAnswer] {
-    let input = try windowState(source: source ?? "tree", intro: pageIntro, slim: false, tree: { pageForDecide(page) }, picture: { try engine.screenshot() }, text: text)
-    return try askDecide(questions: try decideQuestions(questions), state: input.state, zone: input.zone, lossy: input.lossy, model: model)
-}
-func verifyPage(_ engine: BrowserEngine, _ verify: [String: Any], before: String?) -> String {
-    _ = try? waitForPage(engine, selector: nil, seconds: 10)
-    guard var after = try? readPage(engine).text else { return "Verify failed: mac-cu could not read the page." }
-    let end = Date().addingTimeInterval(2)
-    while after == before, Date() < end { usleep(250_000); after = (try? readPage(engine).text) ?? after }
-    if after == before { return "No change: the page is the same as before this action (checked without a decision model)." }
-    do {
-        let answers = try decidePage(engine, page: after, questions: verify["questions"], source: verify.str("source"), text: verify.str("text"), model: verify.str("model"))
-        let lines = answers.map(\.line).joined(separator: "\n")
-        return answers.allSatisfy(\.sure) ? "Verify:\n\(lines)\nThe page is not shown. Use the page action before you use element numbers." : "Verify:\n\(lines)\nNot sure: the page follows.\n\n" + after
-    } catch {
-        let reason = (error as? ToolError)?.message ?? (error as? DecisionServiceError)?.message ?? "The decision request could not be completed."
-        return "Verify failed: \(reason)\n\n" + after
-    }
 }

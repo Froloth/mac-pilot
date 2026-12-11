@@ -73,7 +73,6 @@ private final class Fixture: CDPEngine {
         try require(indices == Array(0...498) + [503], "Late viewport element lost or output left DOM order")
         try require(f.lastPage.int("total") == 504 && f.lastPage.bool("truncated") == true, "Missing cut metadata")
         try require(page.text.hasSuffix("The page elements were cut at 500.\n\nText:\nbody"), "Missing cut notice or Text delimiter")
-        try require(pageForDecide(page.text).contains("2 Button \"node2\""), "Decision page lost role formatting")
 
         func clickRefusal(_ setup: String, _ reason: String, afterMove: String = "", expected: [String] = []) throws {
             f.events.removeAll(); f.hover = afterMove
@@ -127,11 +126,3 @@ func frontmostPID() -> pid_t? { nil }
 func shell(_ path: String, _ args: [String], timeout: Double) -> (status: Int32, output: String) { (-1, "") }
 func jpegBase64(_ image: CGImage, size: CGSize) throws -> String { throw Failure(description: "Unexpected image") }
 func noScreenshot(_ message: String) -> String { message }
-struct DecisionServiceError: Error { let message: String }
-struct DecideAnswer { let line: String, sure: Bool }
-func decideQuestions(_ value: Any?) throws -> [String: Any] { [:] }
-func windowState(source: String, intro: String, slim: Bool, tree: () throws -> String, picture: () throws -> String?,
-                 text: String?) throws -> (state: String, zone: String, lossy: Bool) { throw Failure(description: "Unexpected window") }
-func askDecide(questions: [String: Any], state: String, zone: String, lossy: Bool, model: String?) throws -> [DecideAnswer] {
-    throw Failure(description: "Unexpected decision request")
-}
