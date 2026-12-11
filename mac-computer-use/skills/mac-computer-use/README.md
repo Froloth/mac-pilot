@@ -101,7 +101,7 @@ plugin.
 
 ## License
 
-MIT
+GPL-3.0 (see the repository [LICENSE](../../../LICENSE)). The upstream portions keep their MIT license in this folder's [LICENSE](LICENSE).
 
 
 The menu bar Settings connection check displays the actual synthetic request body and validated response, including elapsed time and failures. It uses saved settings and excludes API keys and authentication headers from its read-only reports.

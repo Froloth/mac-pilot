@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- 저장소 라이선스를 MIT에서 GNU GPL v3.0으로 바꿨다. 2.3.0까지의 릴리스는 MIT로 배포됐고, 원본(BrickleRex) 코드 부분은 MIT 라이선스와 저작자 표시를 유지한다.
+
 ## 2.3.0 — 2026-12-12
 
 mac-computer-use 2.3.0.

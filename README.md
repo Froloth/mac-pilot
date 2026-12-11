@@ -49,4 +49,4 @@ Native checks require a Mac with Xcode. Foreground UI checks run serially on an 
 
 ## License
 
-MIT License — see [LICENSE](LICENSE). Original attribution and the [upstream MIT license](mac-computer-use/skills/mac-computer-use/LICENSE) are retained; see [notices](NOTICE.md).
+GNU General Public License v3.0 — see [LICENSE](LICENSE). Releases up to 2.3.0 were published under the MIT License, and copies obtained under those terms keep them. Original attribution and the [upstream MIT license](mac-computer-use/skills/mac-computer-use/LICENSE) are retained for the upstream portions; see [notices](NOTICE.md).

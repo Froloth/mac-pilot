@@ -27,4 +27,4 @@ Plugin 설치 후 설치된 전체 패키지 안의 setup을 실행하고 필요
 
 ## 라이선스
 
-MIT License — [LICENSE](LICENSE)를 참고하세요. 기존 저작자 표시와 [원본 MIT 라이선스](mac-computer-use/skills/mac-computer-use/LICENSE)는 유지됩니다([고지 사항](NOTICE.md)).
+GNU General Public License v3.0 — [LICENSE](LICENSE)를 참고하세요. 2.3.0까지의 릴리스는 MIT License로 배포했으며, 그 조건으로 받은 사본에는 MIT 조건이 그대로 적용됩니다. 원본 코드 부분의 기존 저작자 표시와 [원본 MIT 라이선스](mac-computer-use/skills/mac-computer-use/LICENSE)는 유지됩니다([고지 사항](NOTICE.md)).
