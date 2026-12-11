@@ -27,14 +27,18 @@ func textResult(_ text: String, isError: Bool = false) -> [String: Any] {
 /// Closed vocabulary for what mac-cu itself established about a mutating call.
 enum ActionEffect: String { case confirmed, partial, unverifiable, refused }
 
-/// The only follow-up mac-cu suggests. It is always a read-only observation: no input, foreground, receipt or chain.
+/// The only follow-ups mac-cu suggests. Each is a read-only observation: no input, foreground, receipt or chain.
 enum SafeNextCall {
     case getAppState(app: String, screenshot: Bool)
+    /// A read-only list on another MCP server (GestureHub `device`/`physical` with action `list`).
+    case gestureHub(tool: String, action: String)
     var json: [String: Any] {
         switch self {
         case let .getAppState(app, shot):
             var arguments: [String: Any] = ["app": app]; if shot { arguments["screenshot"] = true }
             return ["tool": "get_app_state", "arguments": arguments]
+        case let .gestureHub(tool, action):
+            return ["server": "gesturehub", "tool": tool, "arguments": ["action": action]]
         }
     }
 }

@@ -30,6 +30,8 @@ swiftc -parse-as-library "$src/Browser.swift" "$src/Support.swift" "$tests/brows
 isolated "$out/browser-safety"
 swiftc -parse-as-library "$src/AppMatching.swift" "$tests/app-matching-selfcheck.swift" -o "$out/app-matching"
 isolated "$out/app-matching"
+swiftc -parse-as-library "$src/GestureHubRoute.swift" "$src/AppMatching.swift" "$src/Support.swift" "$tests/gesturehub-route-selfcheck.swift" -o "$out/gesturehub-route"
+MAC_CU_NO_GESTUREHUB_LAUNCH=1 isolated "$out/gesturehub-route"
 swiftc -parse-as-library "$src/Support.swift" "$src/CoordinationQueue.swift" "$tests/coordination-selfcheck.swift" -o "$out/coordination"
 isolated "$out/coordination"
 # mac-tutor: pure model/layout/security rules headlessly (plus a source scan of the Tutor files), then the pane and

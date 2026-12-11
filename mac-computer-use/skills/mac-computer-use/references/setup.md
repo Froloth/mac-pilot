@@ -58,4 +58,4 @@ Change only when the user asks. mac-cu reads modes on each call (no restart); st
 | decide fails | [verify-decide.md](verify-decide.md). |
 | No glow | Codex has none. Claude Code: hooks missing or point to an old skill folder: rerun setup. |
 | A click does nothing / keys do nothing | [apps.md](apps.md) notes. |
-| Simulator, iPhone, iPad, Apple Watch, Apple TV or Vision Pro task | Not handled by mac-cu 2.0.0 or later: use `Froloth/GestureHub`. |
+| Simulator, iPhone, iPad, Apple Watch, Apple TV or Vision Pro task | Not handled by mac-cu 2.0.0 or later. mac-cu 2.3.0 starts GestureHub and refuses with a `gesturehub` `next_call` (`device list` for Simulator, `physical list` for real devices); continue with the GestureHub MCP server. Not installed: install `Froloth/GestureHub`. |

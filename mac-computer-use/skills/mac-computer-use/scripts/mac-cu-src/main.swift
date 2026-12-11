@@ -156,7 +156,7 @@ let tools: [[String: Any]] = [
     ], req: ["action"]),
 ]
 
-let serverInstructions = "Read with get_app_state before act and use only its latest numbers, coordinates and capture_id; honor refusals, check structuredContent.effect, never automate credentials. If coordination.waiting reports another session waiting, finish or release chains (act end:true) promptly."
+let serverInstructions = "Read with get_app_state before act and use only its latest numbers, coordinates and capture_id; honor refusals, check structuredContent.effect, never automate credentials. Simulator and iPhone/iPad/Watch targets start GestureHub and refuse with its next_call. If coordination.waiting reports another session waiting, finish or release chains (act end:true) promptly."
 
 // MARK: - Permissions and JSON-RPC dispatch
 
@@ -185,6 +185,7 @@ func callTool(_ name: String, _ args: [String: Any]) -> [String: Any] {
     do {
         if ["get_app_state", "act", "decide"].contains(name), let target = args.str("app") {
             try checkProtectedTarget(name: target, bundleID: nil)
+            if let handOff = gestureHubHandOff(target: target) { return finish(handOff) }
         }
         guard requestAccessibility() else { return finish(textResult(accessibilityHelp, isError: true)) }
         switch name {

@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.3.0 — 2026-12-12
+
+mac-computer-use 2.3.0.
+
+- `get_app_state`, `act`, `decide`가 Xcode 시뮬레이터(`Simulator`, `com.apple.iphonesimulator`), iPhone 미러링(`com.apple.ScreenContinuity`), 기기 식별자(UUID, 하드웨어 UDID), 실행 중인 Mac 앱과 일치하지 않는 iPhone·iPad·Apple Watch·Apple TV·Vision Pro 이름을 받으면 GestureHub에 넘긴다. GestureHub 메뉴 막대 앱이 실행 중이 아니면 백그라운드로 실행하고, `effect: refused`와 읽기 전용 `next_call`(`gesturehub` 서버의 `device list` 또는 `physical list`)을 돌려준다. mac-cu는 여전히 시뮬레이터와 기기를 직접 조작하지 않는다.
+- GestureHub가 설치되어 있지 않으면 실행하지 않고 설치 안내와 함께 거부한다. `MAC_CU_NO_GESTUREHUB_LAUNCH=1` 또는 `CI`에서는 자동 실행을 끈다.
+- `scripts/check.sh`에 `gesturehub-route-selfcheck`를 추가했다.
+
 ## 2.2.0 — 2026-12-09
 
 mac-computer-use 2.2.0.
