@@ -11,8 +11,9 @@ JavaScript in a tab: in your own browser through Apple Events, in your own Chrom
 Chrome extension (as Claude in Chrome does: your logins, real clicks and keys, network requests), or in a
 separate Chrome through the Chrome DevTools Protocol. No other app is needed.
 
-Optionally, `decide` and the `verify` field of `act` and `browser` ask OpenAI Decisions about a window,
-page or text. They send that evidence to OpenAI, so they run only when the user allows it.
+mac-cu sends what it reads only to the agent that called it. Version 3.0.0 removed the OpenAI `decide`
+tool and the `verify` field of `act` and `browser`; an OpenAI API key saved by an earlier version is no
+longer used, and you can delete it in Keychain Access if you like.
 
 When you want to do a task yourself, `tutor` (version 2.1.0) shows you where to click. It brings the app
 forward, opens a small floating Tutor Pane next to the window and highlights the control with a spotlight
@@ -91,17 +92,13 @@ plugin.
 ## What's inside
 
 - `SKILL.md`: the instructions the agent follows
-- `scripts/mac-cu-src/`: the MCP server (tools `get_app_state`, `act`, `browser` and `decide`), and the
+- `scripts/mac-cu-src/`: the MCP server (tools `get_app_state`, `act`, `browser` and `tutor`), and the
   native messaging host of the Chrome extension (the same program; it answers only mac-cu itself, and the
   extension runs only the protocol commands the browser tool needs)
 - `chrome-extension/`: the mac-cu Chrome extension (the browser tool with `"engine": "extension"`)
-- `verify-prompts.md`: the prompts for `act` verify and `decide`
 - `scripts/setup.py`: builds and signs mac-cu.app, connects it to Claude Code and/or Codex, and restarts it
 - `scripts/focus.py`, `scripts/focus-overlay.swift`: the glow and preview of the target window
 
 ## License
 
 GPL-3.0 (see the repository [LICENSE](../../../LICENSE)). The upstream portions keep their MIT license in this folder's [LICENSE](LICENSE).
-
-
-The menu bar Settings connection check displays the actual synthetic request body and validated response, including elapsed time and failures. It uses saved settings and excludes API keys and authentication headers from its read-only reports.

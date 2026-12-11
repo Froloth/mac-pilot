@@ -2,6 +2,8 @@
 
 > The key words MUST, MUST NOT, SHOULD, SHOULD NOT, and MAY in this document are to be interpreted as described in BCP 14 (RFC 2119 and RFC 8174).
 
+> This specification records the 2.1.0 design. Version 3.0.0 removed the `decide` tool and the `verify` argument, so `mac-cu` now has four tools (`get_app_state`, `act`, `browser`, `tutor`) and sends no window content to OpenAI. References to `decide` below describe 2.x.
+
 ## 1. Goal and Problem Statement
 
 When a user asks an agent to perform a macOS workflow, silent end-to-end automation is not always desirable or allowed. Users often want to stay in control, learn where a setting or feature lives, or complete sensitive steps (such as macOS System Settings toggles, privacy approvals, account prompts, or destructive confirmations) themselves.

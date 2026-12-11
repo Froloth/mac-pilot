@@ -311,7 +311,7 @@ func desktopTool(_ name: String, _ args: [String: Any], screenshot: Bool, guides
     let attempt = mode == "auto" && !requested && chain == nil && !popoverHeld ? desktopPrepareAttempt(client, target, actions) : nil
     desktopAttempts[target.pid] = nil; desktopSnapshots[target.pid] = nil
     var result = try act(actions, session: target, foreground: requested, screenshot: screenshot, guides: guides,
-                         verify: args.dict("verify"), goal: args.str("goal"), chain: chain, inputMode: mode, admission: admission,
+                         goal: args.str("goal"), chain: chain, inputMode: mode, admission: admission,
                          fullTree: args.str("tree") == "full")
     if result.bool("isError") != true {
         if let attempt, !attempt.session.app.isTerminated, ProcessInfo.processInfo.systemUptime - attempt.issued < 30 {
@@ -319,7 +319,7 @@ func desktopTool(_ name: String, _ args: [String: Any], screenshot: Bool, guides
             result["structuredContent"] = (result.dict("structuredContent") ?? [:]).merging(["receipt": attempt.token]) { $1 }
             result["content"] = (result.dicts("content") ?? []) + [["type": "text", "text": "Background attempt receipt: " + attempt.token]]
         }
-        if args["verify"] == nil { desktopRecordSnapshot(client, target, observed: false) }
+        desktopRecordSnapshot(client, target, observed: false)
     }
     return result
 }

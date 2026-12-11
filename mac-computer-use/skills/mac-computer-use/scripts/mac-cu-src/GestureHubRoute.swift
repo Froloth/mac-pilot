@@ -4,7 +4,7 @@ import Foundation
 // MARK: - GestureHub hand-off for Simulator and physical Apple device targets
 //
 // mac-cu never drives a Simulator or a real device itself (that work belongs to Froloth/GestureHub).
-// When get_app_state, act or decide names such a target, mac-cu starts the GestureHub menu bar app in the
+// When get_app_state or act names such a target, mac-cu starts the GestureHub menu bar app in the
 // background (if it is installed and not running) and refuses with a read-only GestureHub `next_call`.
 
 enum GestureHubRoute: Equatable {

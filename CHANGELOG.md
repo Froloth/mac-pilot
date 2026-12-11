@@ -4,6 +4,21 @@
 
 - 저장소 라이선스를 MIT에서 GNU GPL v3.0으로 바꿨다. 2.3.0까지의 릴리스는 MIT로 배포됐고, 원본(BrickleRex) 코드 부분은 MIT 라이선스와 저작자 표시를 유지한다.
 
+## 3.0.0 — 2026-12-12
+
+mac-computer-use 3.0.0. 호환성이 깨지는 변경이다.
+
+- mac-cu는 화면·페이지·텍스트를 제어하는 에이전트 외의 서비스로 보내지 않는다. 이를 위해 OpenAI로 내용을 보내던 기능을 모두 제거했다.
+  - MCP `decide` 도구를 제거했다. 호출하면 `Unknown tool decide.`를 돌려준다.
+  - `act`와 `browser`의 `verify` 인자를 제거했다. 스키마에 없고, 넘겨도 무시한다.
+  - 메뉴 막대와 앱 메뉴의 `설정…` 항목과 OpenAI Decisions 설정 창을 제거했다.
+  - MCP 클라이언트가 `OPENAI_API_KEY`, `MAC_CU_DECISION_MODEL` 환경 변수를 데몬에 넘기지 않는다.
+  - 내부 명령 `mac-cu --pick-request`를 제거했다.
+- MCP 도구는 `get_app_state`, `act`, `browser`, `tutor` 네 개다.
+- 예전 버전이 키체인에 저장한 OpenAI API 키는 지우지 않는다. 더 이상 쓰지 않으니 원하면 키체인 접근에서 지운다. 사용자 프로필, 권한, 허용 목록, 캡처는 그대로 둔다.
+- `scripts/check.sh`에서 Decisions 서비스·설정·답변 검사를 제거했다. `check-mcp-tools.py`는 네 도구, `act`·`browser`에 `verify`가 없는지, `initialize` 안내와 도구 스키마에 OpenAI·decide·verify 문구가 없는지 확인한다.
+- 이전 방법은 [설치·이전 절차](docs/installation.md#migrating-to-300)에 적었다.
+
 ## 2.3.0 — 2026-12-12
 
 mac-computer-use 2.3.0.

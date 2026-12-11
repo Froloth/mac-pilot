@@ -29,7 +29,7 @@ private func targetKey(_ value: String) -> String {
 }
 
 /// True for OS security, system settings and approval surfaces by name or bundle ID. `checkProtectedTarget`
-/// hard-blocks these for get_app_state/act/decide; `tutor` only labels them (read-only, highlight-only).
+/// hard-blocks these for get_app_state/act; `tutor` only labels them (read-only, highlight-only).
 func isProtectedTarget(name: String, bundleID: String?) -> Bool {
     [name, bundleID].compactMap({ $0 }).map(targetKey).contains(where: { key in
         protectedTargets.contains(key) || protectedBundlePrefixes.contains(where: key.hasPrefix)

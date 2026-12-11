@@ -1,6 +1,6 @@
 #!/bin/bash
 # Repository check for the desktop-only mac-computer-use package: distribution, native build routing,
-# a headless MCP tools/list probe, security/browser/decide/tutor self-checks and the bounded status item check.
+# a headless MCP tools/list probe, security/browser/tutor self-checks and the bounded status item check.
 # Scratch output stays under TMPDIR (default /Volumes/eyedisk/tmp). Nothing here contacts the installed
 # mac-cu daemon or its daemon.sock; HOME is redirected for every compiled check.
 set -euo pipefail
@@ -17,7 +17,7 @@ trap 'rm -rf "$out"' EXIT
 mkdir -p "$out/home"
 isolated() { CFFIXED_USER_HOME="$out/home" HOME="$out/home" "$@"; }
 
-# Full mac-cu compile plus in-process initialize and tools/list: exactly the five desktop tools.
+# Full mac-cu compile plus in-process initialize and tools/list: exactly the four desktop tools.
 python3 -B "$tests/check-mcp-tools.py" --output-parent "$out"
 
 # main.swift without its command-line dispatch, for self-checks that link production definitions.
@@ -41,11 +41,6 @@ isolated "$out/tutor-model" "$src"
 swiftc -parse-as-library "$src/TutorModel.swift" "$src/TutorLayout.swift" "$src/TutorOverlay.swift" "$src/Support.swift" "$src/SecurityBroker.swift" \
     "$tests/native-selfcheck-entry.swift" "$tests/tutor-ui-selfcheck.swift" -o "$out/tutor-ui"
 isolated python3 "$tests/native_check_support.py" --selfcheck "$out/tutor-ui" --timeout 30
-swiftc "$src/DecisionService.swift" "$tests/decision-service-selfcheck.swift" -o "$out/decision-service"
-isolated "$out/decision-service"
-swiftc -parse-as-library "$src/DecisionService.swift" "$src/DecisionSettingsWindow.swift" "$tests/native-selfcheck-entry.swift" "$tests/decision-settings-selfcheck.swift" -o "$out/decision-settings"
-isolated python3 "$tests/native_check_support.py" --selfcheck "$out/decision-settings" --timeout 30
-python3 "$tests/check-decision-answer.py"
 python3 -B "$tests/setup-signing-selfcheck.py"
 python3 -B "$tests/setup-icon-selfcheck.py"
 if [[ "${1:-}" == "--live" || "${MAC_PILOT_LIVE_DESKTOP_CHECKS:-0}" == "1" ]]; then

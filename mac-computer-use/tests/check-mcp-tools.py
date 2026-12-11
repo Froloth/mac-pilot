@@ -21,7 +21,8 @@ sys.path[:0] = [str(tests), str(scripts)]
 from native_build import run_swift, sources
 from native_check_support import check_routes, isolated_main, run_owned
 
-EXPECTED = ['get_app_state', 'act', 'browser', 'decide', 'tutor']
+EXPECTED = ['get_app_state', 'act', 'browser', 'tutor']
+REMOVED_PARAMETERS = {'act': 'verify', 'browser': 'verify'}
 TUTOR_ACTIONS = ['start', 'update', 'status', 'wait', 'next', 'prev', 'goto', 'focus', 'stop']
 TUTOR_EXPECT_KINDS = ['checked', 'value_equals', 'element_appears', 'element_disappears', 'window_title_contains', 'any_change']
 PROBE = r'''
@@ -72,7 +73,14 @@ def main():
     names = [tool['name'] for tool in replies[2]['result']['tools']]
     if names != EXPECTED:
         sys.exit(f'tools/list returned {names}, expected {EXPECTED}.')
-    tutor = next(t for t in replies[2]['result']['tools'] if t['name'] == 'tutor')
+    by_name = {t['name']: t for t in replies[2]['result']['tools']}
+    for tool, parameter in REMOVED_PARAMETERS.items():
+        if parameter in by_name[tool]['inputSchema']['properties']:
+            sys.exit(f'{tool} still takes {parameter}.')
+    instructions = replies[1]['result'].get('instructions', '')
+    if any(word in (instructions + json.dumps(replies[2]['result']['tools'])).lower() for word in ('openai', 'decide', 'verify')):
+        sys.exit('initialize instructions or tool schemas still mention OpenAI, decide or verify.')
+    tutor = by_name['tutor']
     props = tutor['inputSchema']['properties']
     if tutor['inputSchema'].get('required') != ['action'] or props['action'].get('enum') != TUTOR_ACTIONS:
         sys.exit(f'tutor action schema changed: {props["action"]}')
@@ -83,7 +91,7 @@ def main():
         sys.exit(f'tutor parameters changed: {sorted(props)}')
     size = len(json.dumps(replies[2]['result']['tools'], separators=(',', ':'), ensure_ascii=False))
     print(f'PASS MCP initialize: serverInfo {json.dumps(info, sort_keys=True)}')
-    print(f'PASS MCP tools/list: {json.dumps(names)} ({size} schema chars)')
+    print(f'PASS MCP tools/list: {json.dumps(names)} ({size} schema chars); act and browser take no verify, no OpenAI/decide/verify text')
     print(f'PASS tutor schema: actions {json.dumps(TUTOR_ACTIONS)}, expect kinds {json.dumps(TUTOR_EXPECT_KINDS)}')
     shutil.rmtree(out)
 
