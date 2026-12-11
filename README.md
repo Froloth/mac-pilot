@@ -33,7 +33,7 @@ Installing the Plugin alone does not register mac-cu MCP. Follow [installation a
 
 MCP tools: `get_app_state` and `act` (macOS accessibility, background-first input, foreground retry and chains), `browser` (`apple_events` in the user's own browser, `extension` in the user's own Chrome, `devtools` in a separate Chrome profile) and `tutor` (a floating Tutor Pane and a click-through spotlight that guide the user through steps they perform themselves; it never clicks or types). mac-cu sends no screen, page or text content to a service other than the controlling agent; 3.0.0 removed the OpenAI `decide` tool and the `verify` argument.
 
-OS security, System Settings, password and approval surfaces, focused secure text fields and credential sheets are refused before input. `tutor` may highlight a protected surface such as System Settings so the user can act there; it reads only roles, labels and frames there and never reads secure field or credential sheet values. Remote approval through the kc-secret broker is available only to an Apple-signed mac-cu build.
+OS security, System Settings, password and approval surfaces, focused secure text fields and credential sheets are refused before input. `tutor` may highlight a protected surface such as System Settings so the user can act there; it reads only roles, labels and frames there and never reads secure field or credential sheet values. Remote approval through the RemoteSudo broker is available only to an Apple-signed mac-cu build.
 
 ## Development and release
 

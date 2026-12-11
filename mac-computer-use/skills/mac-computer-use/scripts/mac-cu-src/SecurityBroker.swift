@@ -6,7 +6,7 @@ import Security
 private let protectedBundleIDs: Set<String> = [
     "com.apple.securityagent", "com.apple.coreautha", "com.apple.usernotificationcenter",
     "com.apple.loginwindow", "com.apple.systempreferences", "com.apple.keychainaccess",
-    "com.apple.passwords", "dev.oozoofrog.kcsecretmac", "com.oozoofrog.oozoofrog",
+    "com.apple.passwords", "dev.oozoofrog.remotesudomac", "com.oozoofrog.oozoofrog",
     "com.apple.localauthentication.uiagent", "com.apple.tcc.authorizationpromptservice",
     "com.apple.coreservices.uiagent", "com.apple.accessibility.universalaccessauthwarn",
     "com.apple.security.keychain-circle-notification", "com.apple.authenticationservices.helper",
@@ -17,7 +17,7 @@ private let protectedBundleIDs: Set<String> = [
 private let protectedAppNames: Set<String> = [
     "securityagent", "coreautha", "usernotificationcenter", "loginwindow", "system settings",
     "system preferences", "시스템 설정", "keychain access", "키체인 접근", "passwords", "암호",
-    "kcsecretmac", "oozoofrog", "우주개구리",
+    "remotesudo", "oozoofrog", "우주개구리",
 ]
 private let protectedTargets = protectedBundleIDs.union(protectedAppNames)
 private let protectedBundlePrefixes = [
@@ -254,7 +254,7 @@ func approveApp(
     }
 }
 
-struct KCSecretBrokerClient: AppApprovalBroker {
+struct RemoteSudoBrokerClient: AppApprovalBroker {
     private static let kind = "mac_ui_app"
     private static let operation = "observe_and_act"
     private static let maxFrameBytes = 2 * 1024 * 1024
@@ -269,10 +269,11 @@ struct KCSecretBrokerClient: AppApprovalBroker {
     private let teamIdentifier: String
     private let signingIdentifier: String
 
+    // RemoteSudo kept the daemon socket directory name from its predecessor; the path is its live contract.
     init(
         socketURL: URL = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/kc-secret/ipc.sock"),
-        teamIdentifier: String = "HY47J4787Q", signingIdentifier: String = "dev.oozoofrog.KCSecretMac"
+        teamIdentifier: String = "HY47J4787Q", signingIdentifier: String = "dev.oozoofrog.RemoteSudoMac"
     ) {
         self.socketURL = socketURL
         self.teamIdentifier = teamIdentifier
@@ -306,9 +307,9 @@ struct KCSecretBrokerClient: AppApprovalBroker {
     }
 
     private struct Authorization: Encodable {
-        let kind = KCSecretBrokerClient.kind
+        let kind = RemoteSudoBrokerClient.kind
         let subject: String
-        let operation = KCSecretBrokerClient.operation
+        let operation = RemoteSudoBrokerClient.operation
         let summary: String
         let parametersDigest: String
         let onBehalfOf: String
@@ -321,9 +322,9 @@ struct KCSecretBrokerClient: AppApprovalBroker {
 
     private struct Consumption: Encodable {
         let leaseId: UUID
-        let kind = KCSecretBrokerClient.kind
+        let kind = RemoteSudoBrokerClient.kind
         let subject: String
-        let operation = KCSecretBrokerClient.operation
+        let operation = RemoteSudoBrokerClient.operation
         let parametersDigest: String
     }
 
@@ -362,12 +363,12 @@ struct KCSecretBrokerClient: AppApprovalBroker {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         guard let reply = try? decoder.decode(Response.self, from: data) else {
-            throw ToolError("The kc-secret approval reply is malformed.")
+            throw ToolError("The RemoteSudo approval reply is malformed.")
         }
-        guard reply.id == requestID else { throw ToolError("The kc-secret approval reply has an unexpected request ID.") }
+        guard reply.id == requestID else { throw ToolError("The RemoteSudo approval reply has an unexpected request ID.") }
         guard (reply.ok && reply.exitCode == 0 && reply.error == nil)
             || (!reply.ok && reply.exitCode != 0 && reply.error != nil) else {
-            throw ToolError("The kc-secret approval reply has an invalid status.")
+            throw ToolError("The RemoteSudo approval reply has an invalid status.")
         }
         return reply
     }
@@ -378,7 +379,7 @@ struct KCSecretBrokerClient: AppApprovalBroker {
         let reply = try decodeReply(data, requestID: requestID)
         if let failure = reply.error {
             if failure.error == "approval_denied" { return .remoteDenied }
-            // kc-secret uses lease_denied for protected targets and other lease refusals.
+            // RemoteSudo uses lease_denied for protected targets and other lease refusals.
             if failure.error == "lease_denied",
                failure.message == "'\(subject)' is a protected system or approval app and cannot be automated." {
                 return .remoteProtectedTarget
@@ -429,7 +430,7 @@ struct KCSecretBrokerClient: AppApprovalBroker {
     }
 
     static func frame(_ data: Data) throws -> Data {
-        guard (1...maxFrameBytes).contains(data.count) else { throw ToolError("The kc-secret approval request has an invalid length.") }
+        guard (1...maxFrameBytes).contains(data.count) else { throw ToolError("The RemoteSudo approval request has an invalid length.") }
         var length = UInt32(data.count).bigEndian
         var frame = withUnsafeBytes(of: &length) { Data($0) }
         frame.append(data)
@@ -438,7 +439,7 @@ struct KCSecretBrokerClient: AppApprovalBroker {
 
     static func framePayloadSize(_ length: UInt32) throws -> Int {
         let count = Int(UInt32(bigEndian: length))
-        guard (1...maxFrameBytes).contains(count) else { throw ToolError("The kc-secret approval reply has an invalid length.") }
+        guard (1...maxFrameBytes).contains(count) else { throw ToolError("The RemoteSudo approval reply has an invalid length.") }
         return count
     }
 
@@ -446,7 +447,7 @@ struct KCSecretBrokerClient: AppApprovalBroker {
         for (url, fileType) in [(socketURL.deletingLastPathComponent(), S_IFDIR), (socketURL, S_IFSOCK)] {
             var info = stat()
             guard lstat(url.path, &info) == 0, info.st_uid == geteuid(), info.st_mode & S_IFMT == fileType else {
-                throw ToolError("The kc-secret approval socket or its parent has an unexpected type or owner.")
+                throw ToolError("The RemoteSudo approval socket or its parent has an unexpected type or owner.")
             }
         }
     }
@@ -459,7 +460,7 @@ struct KCSecretBrokerClient: AppApprovalBroker {
         guard getpeereid(fd, &uid, &gid) == 0, uid == geteuid(),
               getsockopt(fd, localSocketLevel, localPeerToken, &token, &length) == 0,
               length == MemoryLayout.size(ofValue: token) else {
-            throw ToolError("Could not verify the kc-secret approval socket peer.")
+            throw ToolError("Could not verify the RemoteSudo approval socket peer.")
         }
         let audit = withUnsafeBytes(of: &token) { Data($0) }
         var peer: SecCode?
@@ -468,7 +469,7 @@ struct KCSecretBrokerClient: AppApprovalBroker {
               let info = Self.appleSigningInfo(peer),
               info[kSecCodeInfoTeamIdentifier as String] as? String == teamIdentifier,
               info[kSecCodeInfoIdentifier as String] as? String == signingIdentifier else {
-            throw ToolError("The kc-secret approval socket peer does not match the required signing identity.")
+            throw ToolError("The RemoteSudo approval socket peer does not match the required signing identity.")
         }
     }
 
@@ -478,17 +479,17 @@ struct KCSecretBrokerClient: AppApprovalBroker {
         var address = sockaddr_un()
         let path = socketURL.path.utf8CString
         guard path.count <= MemoryLayout.size(ofValue: address.sun_path) else {
-            throw ToolError("The kc-secret approval socket path is too long.")
+            throw ToolError("The RemoteSudo approval socket path is too long.")
         }
         address.sun_family = sa_family_t(AF_UNIX)
         withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: path.map(UInt8.init(bitPattern:))) }
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
-        guard fd >= 0 else { throw ToolError("Could not open the kc-secret approval socket.") }
+        guard fd >= 0 else { throw ToolError("Could not open the RemoteSudo approval socket.") }
         defer { close(fd) }
         var noSignal: Int32 = 1
         guard fcntl(fd, F_SETFD, FD_CLOEXEC) == 0, fcntl(fd, F_SETFL, O_NONBLOCK) == 0,
               setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, socklen_t(MemoryLayout<Int32>.size)) == 0 else {
-            throw ToolError("Could not configure the kc-secret approval socket.")
+            throw ToolError("Could not configure the RemoteSudo approval socket.")
         }
 
         let deadline = DispatchTime.now() + timeout
@@ -497,12 +498,12 @@ struct KCSecretBrokerClient: AppApprovalBroker {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
         }
         if connected != 0 {
-            guard errno == EINPROGRESS || errno == EINTR else { throw ToolError("The kc-secret approval broker is unavailable.") }
+            guard errno == EINPROGRESS || errno == EINTR else { throw ToolError("The RemoteSudo approval broker is unavailable.") }
             try wait(fd, for: POLLOUT, until: deadline, isCancelled: isCancelled)
             var socketError: Int32 = 0
             var size = socklen_t(MemoryLayout<Int32>.size)
             guard getsockopt(fd, SOL_SOCKET, SO_ERROR, &socketError, &size) == 0, socketError == 0 else {
-                throw ToolError("The kc-secret approval broker is unavailable.")
+                throw ToolError("The RemoteSudo approval broker is unavailable.")
             }
         }
         try checkPeer(fd)
@@ -535,7 +536,7 @@ struct KCSecretBrokerClient: AppApprovalBroker {
             let length = buffer.count - offset
             let size = writing ? send(fd, base + offset, length, 0) : recv(fd, base + offset, length, 0)
             if size < 0, errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK { continue }
-            guard size > 0 else { throw ToolError("The kc-secret approval connection closed before the reply completed.") }
+            guard size > 0 else { throw ToolError("The RemoteSudo approval connection closed before the reply completed.") }
             offset += size
         }
     }
@@ -545,14 +546,14 @@ struct KCSecretBrokerClient: AppApprovalBroker {
         while true {
             try checkApprovalCancellation(isCancelled)
             let now = DispatchTime.now().uptimeNanoseconds
-            guard deadline.uptimeNanoseconds > now else { throw ToolError("The kc-secret approval broker timed out.") }
+            guard deadline.uptimeNanoseconds > now else { throw ToolError("The RemoteSudo approval broker timed out.") }
             let milliseconds = (deadline.uptimeNanoseconds - now + 999_999) / 1_000_000
             let result = poll(&descriptor, 1, Int32(min(milliseconds, 50)))
             if result > 0 {
                 if descriptor.revents & descriptor.events != 0 { return }
-                throw ToolError("The kc-secret approval connection closed.")
+                throw ToolError("The RemoteSudo approval connection closed.")
             }
-            if result < 0, errno != EINTR { throw ToolError("The kc-secret approval connection failed.") }
+            if result < 0, errno != EINTR { throw ToolError("The RemoteSudo approval connection failed.") }
         }
     }
 }
