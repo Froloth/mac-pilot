@@ -78,7 +78,7 @@ private func expectError(_ fragment: String, _ run: () throws -> Void) {
         checkLocalOnlyTimeout()
         try checkSocketPin(scratch)
         if CommandLine.arguments.contains("--expect-ad-hoc") {
-            require(!KCSecretBrokerClient.isSelfAppleSigned(), "ad-hoc executable cannot use the remote broker")
+            require(!RemoteSudoBrokerClient.isSelfAppleSigned(), "ad-hoc executable cannot use the remote broker")
             print("PASS ad-hoc executable disables remote approval")
         }
         print("PASS security broker self-check")
@@ -87,10 +87,10 @@ private func expectError(_ fragment: String, _ run: () throws -> Void) {
     static func checkProtectedTargets() {
         let names = ["SecurityAgent", "CoreAuthA", "UserNotificationCenter", "loginwindow", "System Settings",
                      "System Preferences", "시스템 설정", "Keychain Access", "키체인 접근", "Passwords", "암호",
-                     "KCSecretMac", "Oozoofrog", "우주개구리"]
+                     "RemoteSudo", "Oozoofrog", "우주개구리"]
         let bundleIDs = ["com.apple.securityagent", "com.apple.coreautha", "com.apple.usernotificationcenter",
                          "com.apple.loginwindow", "com.apple.systempreferences", "com.apple.keychainaccess",
-                         "com.apple.passwords", "dev.oozoofrog.kcsecretmac", "com.oozoofrog.oozoofrog",
+                         "com.apple.passwords", "dev.oozoofrog.remotesudomac", "com.oozoofrog.oozoofrog",
                          "com.apple.localauthentication.uiagent", "com.apple.tcc.authorizationpromptservice",
                          "com.apple.coreservices.uiagent", "com.apple.accessibility.universalaccessauthwarn",
                          "com.apple.security.keychain-circle-notification", "com.apple.authenticationservices.helper",
@@ -233,7 +233,7 @@ private func expectError(_ fragment: String, _ run: () throws -> Void) {
         ]
         var reply: [String: Any] = ["id": id.uuidString, "ok": true, "exitCode": 0, "actionAuthorized": authorization]
         func decode(_ envelope: [String: Any]) throws -> AppApprovalDecision {
-            try KCSecretBrokerClient.authorizationResult(JSONSerialization.data(withJSONObject: envelope), requestID: id,
+            try RemoteSudoBrokerClient.authorizationResult(JSONSerialization.data(withJSONObject: envelope), requestID: id,
                                                          subject: subject, parametersDigest: lease.parametersDigest)
         }
         require(try decode(reply) == .remoteApproved(lease), "valid authorization with subject case folded")
@@ -282,7 +282,7 @@ private func expectError(_ fragment: String, _ run: () throws -> Void) {
                 "id": id.uuidString, "ok": ok, "exitCode": exitCode,
                 "error": ["ok": false, codeField: code, "message": message, "keys": [], "next_action": ""],
             ]
-            return try KCSecretBrokerClient.authorizationResult(JSONSerialization.data(withJSONObject: reply), requestID: id,
+            return try RemoteSudoBrokerClient.authorizationResult(JSONSerialization.data(withJSONObject: reply), requestID: id,
                                                                 subject: subject, parametersDigest: "fixture-digest")
         }
         require(try decode("approval_denied", "User declined") == .remoteDenied, "explicit user denial")
@@ -296,7 +296,7 @@ private func expectError(_ fragment: String, _ run: () throws -> Void) {
 
     static func checkConsumptionWire() throws {
         let id = UUID(), lease = MockBroker().lease, subject = "dev.example.Editor"
-        let frame = try KCSecretBrokerClient.consumptionFrame(requestID: id, lease: lease, subject: subject)
+        let frame = try RemoteSudoBrokerClient.consumptionFrame(requestID: id, lease: lease, subject: subject)
         let envelope = try JSONSerialization.jsonObject(with: frame.dropFirst(4)) as? [String: Any]
         let payload = envelope?["consumeAction"] as? [String: String]
         require(envelope?["id"] as? String == id.uuidString && envelope?["method"] as? String == "consume_action",
@@ -308,7 +308,7 @@ private func expectError(_ fragment: String, _ run: () throws -> Void) {
         let receipt = ["leaseId": lease.leaseID.uuidString, "expiresAt": "2099-01-01T00:00:00Z"]
         var reply: [String: Any] = ["id": id.uuidString, "ok": true, "exitCode": 0, "actionConsumed": receipt]
         func consume() throws {
-            try KCSecretBrokerClient.checkConsumption(JSONSerialization.data(withJSONObject: reply), requestID: id, leaseID: lease.leaseID)
+            try RemoteSudoBrokerClient.checkConsumption(JSONSerialization.data(withJSONObject: reply), requestID: id, leaseID: lease.leaseID)
         }
         try consume()
         for (field, invalid, error) in [
@@ -333,14 +333,14 @@ private func expectError(_ fragment: String, _ run: () throws -> Void) {
     static func checkFrameLimit() throws {
         let limit = 2 * 1024 * 1024
         let payload = Data(repeating: 0x41, count: limit)
-        let frame = try KCSecretBrokerClient.frame(payload)
+        let frame = try RemoteSudoBrokerClient.frame(payload)
         require(Array(frame.prefix(4)) == [0, 32, 0, 0] && frame.dropFirst(4) == payload,
                 "exactly 2 MiB encodes with a big-endian length")
-        require(try KCSecretBrokerClient.framePayloadSize(UInt32(limit).bigEndian) == limit,
+        require(try RemoteSudoBrokerClient.framePayloadSize(UInt32(limit).bigEndian) == limit,
                 "exactly 2 MiB is accepted by receiver")
         for size in [0, limit + 1] {
-            expectError("request has an invalid length") { _ = try KCSecretBrokerClient.frame(Data(count: size)) }
-            expectError("reply has an invalid length") { _ = try KCSecretBrokerClient.framePayloadSize(UInt32(size).bigEndian) }
+            expectError("request has an invalid length") { _ = try RemoteSudoBrokerClient.frame(Data(count: size)) }
+            expectError("reply has an invalid length") { _ = try RemoteSudoBrokerClient.framePayloadSize(UInt32(size).bigEndian) }
         }
         print("PASS both frame directions accept exactly 2 MiB and reject zero or oversized lengths")
     }
@@ -450,7 +450,7 @@ private func expectError(_ fragment: String, _ run: () throws -> Void) {
         let link = scratch.appendingPathComponent("link")
         try FileManager.default.createSymbolicLink(at: link, withDestinationURL: scratch)
         for invalid in [file, link, link.appendingPathComponent("ipc.sock")] {
-            expectError("unexpected type or owner") { try KCSecretBrokerClient(socketURL: invalid).checkSocketPath() }
+            expectError("unexpected type or owner") { try RemoteSudoBrokerClient(socketURL: invalid).checkSocketPath() }
         }
         let path = scratch.appendingPathComponent("ipc.sock")
         var address = sockaddr_un()
@@ -465,11 +465,11 @@ private func expectError(_ fragment: String, _ run: () throws -> Void) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(listener, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
         }
         require(bound == 0 && listen(listener, 1) == 0, "bind test listener")
-        let broker = KCSecretBrokerClient(socketURL: path)
+        let broker = RemoteSudoBrokerClient(socketURL: path)
         try broker.checkSocketPath()
         let socketLink = scratch.appendingPathComponent("linked.sock")
         try FileManager.default.createSymbolicLink(at: socketLink, withDestinationURL: path)
-        expectError("unexpected type or owner") { try KCSecretBrokerClient(socketURL: socketLink).checkSocketPath() }
+        expectError("unexpected type or owner") { try RemoteSudoBrokerClient(socketURL: socketLink).checkSocketPath() }
         expectError("required signing identity") {
             _ = try broker.authorizeAction(subject: "dev.example.Editor", sessionLabel: "self-check", isCancelled: { false })
         }

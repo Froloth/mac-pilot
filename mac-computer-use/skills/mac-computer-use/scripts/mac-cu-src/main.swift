@@ -59,7 +59,7 @@ func saveAlwaysAllowed(_ name: String, bundleID: String?) {
     else { try? line.write(to: savedAllowList, atomically: true, encoding: .utf8) }
 }
 
-private let brokerSigningAvailable = KCSecretBrokerClient.isSelfAppleSigned()
+private let brokerSigningAvailable = RemoteSudoBrokerClient.isSelfAppleSigned()
 
 func approve(_ name: String, bundleID: String?) throws {
     try checkProtectedTarget(name: name, bundleID: bundleID)
@@ -69,7 +69,7 @@ func approve(_ name: String, bundleID: String?) throws {
         guard brokerSigningAvailable else {
             return (nil, "Remote approval is disabled because this mac-cu build is ad-hoc signed or lacks a valid Apple signature.")
         }
-        return (KCSecretBrokerClient(), nil)
+        return (RemoteSudoBrokerClient(), nil)
     }, allowed: alwaysAllowed, save: { saveAlwaysAllowed(name, bundleID: bundleID) },
        focusBusy: { client.map { desktopFocusBusy(owner: $0) } ?? false },
        askLocal: { askUser(app: name, bundleID: bundleID, cancellation: $0) })
