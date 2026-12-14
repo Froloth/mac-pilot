@@ -41,7 +41,7 @@ The top-level package is also its marketplace delivery directory; no `plugins/` 
 
 ```sh
 python3 scripts/validate_distribution.py
-TMPDIR=/Volumes/eyedisk/tmp bash scripts/check.sh
+TMPDIR=/Volumes/InternalFast/tmp bash scripts/check.sh
 python3 scripts/package_release.py --output dist
 ```
 

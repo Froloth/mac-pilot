@@ -4,7 +4,7 @@ The canonical `mac-computer-use/` package lives at the repository root and is de
 
 ```sh
 python3 scripts/validate_distribution.py
-TMPDIR=/Volumes/eyedisk/tmp bash scripts/check.sh
+TMPDIR=/Volumes/InternalFast/tmp bash scripts/check.sh
 ```
 
 `check.sh` validates the distribution, runs the native build unit tests, compiles mac-cu and probes MCP `initialize` and `tools/list` in process (exactly `get_app_state`, `act`, `browser`, `tutor`, with no `verify` argument; no daemon socket), runs the security broker, browser safety, app matching, GestureHub route, coordination, tutor and setup self-checks, then the bounded status item check. Compiled checks run with `HOME` redirected into the scratch directory. The status item check uses the real desktop: run it on an unlocked, awake desktop with no system alert in front.

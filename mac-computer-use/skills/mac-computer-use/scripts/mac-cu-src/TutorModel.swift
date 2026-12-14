@@ -223,9 +223,9 @@ struct TutorStep: Equatable {
         if allowID, let v = value("id") { guard let s = nonEmpty(v as? String) else { throw TutorInputError("step.id must be a non-empty string.") }; id = s }
         if let v = value("title") {
             guard let s = nonEmpty(v as? String) else { throw TutorInputError("step.title must be a non-empty string.") }
-            title = String(s.prefix(160))
+            title = String(s.prefix(240))
         } else if requireTitle { throw TutorInputError("Every step needs a title (one imperative line).") }
-        if let v = value("detail") { detail = nonEmpty(v as? String).map { String($0.prefix(400)) } }
+        if let v = value("detail") { detail = nonEmpty(v as? String).map { String($0.prefix(2000)) } }
         if let v = value("targetlabel") { targetLabel = nonEmpty(v as? String).map { String($0.prefix(80)) } }
         if let v = value("target") {
             guard let d = v as? [String: Any] else { throw TutorInputError("step.target must be an object.") }

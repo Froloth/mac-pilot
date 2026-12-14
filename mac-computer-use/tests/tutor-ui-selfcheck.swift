@@ -132,6 +132,52 @@ struct TutorUISelfcheck {
                                           steps: (1...20).map { ["title": "단계 \($0) 진행"] })
         pane.render(TutorPaneContent(engine: many), appIcon: nil)
         check(pane.frame.height <= TutorLayout.maxExpandedPaneHeight, "20-step checklist stays bounded (\(pane.frame.height))")
+
+        // Long title and detail never truncate at 2 lines; medium detail expands without scrolling, very long detail
+        // scrolls inside detailScroll while keeping the footer visible (including with an expanded checklist), and
+        // repeated renders of the same step keep the user's scroll position until the step changes.
+        pane.setChecklistExpanded(false)
+        check(pane.titleTextField.maximumNumberOfLines == 0 && pane.titleTextField.lineBreakMode == .byWordWrapping, "title wraps without a 2-line cap")
+        check(pane.detailTextField.maximumNumberOfLines == 0 && pane.detailTextField.lineBreakMode == .byWordWrapping, "detail wraps without a 2-line cap")
+        let mediumDetail = "시스템 설정에서 개인정보 보호 및 보안 항목을 연 뒤 손쉬운 사용 목록에서 mac-cu를 찾아 오른쪽 스위치를 켜세요. 목록에 보이지 않으면 아래 추가 버튼을 눌러 선택할 수 있습니다."
+        let hugeDetail = Array(repeating: "긴 단계 설명이 잘리지 않고 끝까지 표시되는지 확인합니다. 내용이 패널 최대 높이를 넘으면 스크롤 영역으로 전환되어 하단 버튼을 가리지 않습니다.", count: 10).joined(separator: "\n")
+        let longSteps: [[String: Any]] = [
+            ["title": "개인정보 보호 및 보안에서 손쉬운 사용 권한을 허용하고 mac-cu 스위치를 켠 뒤 다시 시도합니다", "detail": mediumDetail],
+            ["title": "매우 긴 설명이 포함된 다음 단계", "detail": hugeDetail],
+        ]
+        var longEngine = try! TutorEngine.start(title: "긴 설명 검사", app: "Calculator", bundleID: "com.apple.calculator", steps: longSteps)
+        pane.render(TutorPaneContent(engine: longEngine), appIcon: nil)
+        let medDetailHeight = pane.detailTextField.frame.height
+        let medScrollHeight = pane.detailScrollView.frame.height
+        let medFooterRect = pane.footerView.convert(pane.footerView.bounds, to: pane.contentView!)
+        check(medDetailHeight > 45 && medScrollHeight >= medDetailHeight - 0.5 && !pane.detailScrollView.hasVerticalScroller,
+              "medium multi-line detail renders in full without scrolling (text=\(medDetailHeight), scroll=\(medScrollHeight))")
+        check(pane.contentView!.bounds.contains(medFooterRect), "footer stays inside pane bounds for medium detail (\(medFooterRect) in \(pane.contentView!.bounds))")
+
+        try! longEngine.advance(by: .user)
+        pane.render(TutorPaneContent(engine: longEngine), appIcon: nil)
+        let hugeDetailHeight = pane.detailTextField.frame.height
+        let hugeScrollHeight = pane.detailScrollView.frame.height
+        let hugeFooterRect = pane.footerView.convert(pane.footerView.bounds, to: pane.contentView!)
+        check(pane.frame.height <= TutorLayout.maxExpandedPaneHeight, "huge detail keeps pane within max height (\(pane.frame.height))")
+        check(hugeDetailHeight > hugeScrollHeight && pane.detailScrollView.hasVerticalScroller,
+              "very long detail enables scrolling instead of truncating (text=\(hugeDetailHeight), scroll=\(hugeScrollHeight))")
+        check(pane.contentView!.bounds.contains(hugeFooterRect), "footer stays inside pane bounds for huge detail (\(hugeFooterRect) in \(pane.contentView!.bounds))")
+
+        // Repeated polling render of the same step preserves scroll offset; step change resets to top.
+        pane.detailScrollView.contentView.setBoundsOrigin(NSPoint(x: 0, y: 40))
+        pane.detailScrollView.reflectScrolledClipView(pane.detailScrollView.contentView)
+        pane.render(TutorPaneContent(engine: longEngine), appIcon: nil)
+        check(abs(pane.detailScrollView.contentView.bounds.origin.y - 40) < 1, "same-step re-render preserves detail scroll offset")
+        pane.setChecklistExpanded(true)
+        let bothFooterRect = pane.footerView.convert(pane.footerView.bounds, to: pane.contentView!)
+        check(pane.frame.height <= TutorLayout.maxExpandedPaneHeight && pane.detailScrollView.frame.height >= 44 && pane.contentView!.bounds.contains(bothFooterRect),
+              "huge detail + expanded checklist both fit without clipping footer")
+        pane.setChecklistExpanded(false)
+        try! longEngine.back(by: .user)
+        pane.render(TutorPaneContent(engine: longEngine), appIcon: nil)
+        check(pane.detailScrollView.contentView.bounds.origin.y == 0, "step change resets detail scroll to top")
+
         // Completed state hides prev/skip/recheck and leaves only 닫기.
         var doneEngine = try! TutorEngine.start(title: nil, app: "Calculator", bundleID: "com.apple.calculator", steps: [["title": "완료"]])
         try! doneEngine.advance(by: .user)

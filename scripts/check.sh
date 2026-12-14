@@ -1,11 +1,11 @@
 #!/bin/bash
 # Repository check for the desktop-only mac-computer-use package: distribution, native build routing,
 # a headless MCP tools/list probe, security/browser/tutor self-checks and the bounded status item check.
-# Scratch output stays under TMPDIR (default /Volumes/eyedisk/tmp). Nothing here contacts the installed
+# Scratch output stays under TMPDIR (default /Volumes/InternalFast/tmp). Nothing here contacts the installed
 # mac-cu daemon or its daemon.sock; HOME is redirected for every compiled check.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-export TMPDIR="${TMPDIR:-/Volumes/eyedisk/tmp}"
+export TMPDIR="${TMPDIR:-/Volumes/InternalFast/tmp}"
 mkdir -p "$TMPDIR"
 python3 scripts/validate_distribution.py
 python3 -m unittest discover -s scripts/tests -v

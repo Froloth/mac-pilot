@@ -119,6 +119,9 @@ struct ToolError: Error { let message: String; var stale = false; init(_ m: Stri
         expectError("unknown target field") { _ = try TutorEngine.start(title: nil, app: "A", bundleID: nil, steps: [["title": "x", "target": ["label": "y"]]]) }
         let twenty = try? TutorEngine.start(title: nil, app: "A", bundleID: nil, steps: Array(repeating: ["title": "x"], count: 20).enumerated().map { ["id": "s\($0.offset)", "title": "x"] })
         check(twenty?.state.steps.count == 20, "20 steps accepted")
+        let longDetail = String(repeating: "가나다라마바사아자차", count: 80)
+        let longStep = try? TutorEngine.start(title: nil, app: "A", bundleID: nil, steps: [["title": "긴 설명", "detail": longDetail]])
+        check(longStep?.currentStep.detail?.count == 800, "long detail (>400 chars) preserved up to 2000 chars")
 
         // Snapshot shape (structuredContent).
         let snap = e.snapshot(extra: ["timedOut": false])

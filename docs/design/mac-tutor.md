@@ -202,7 +202,7 @@ Returns concise human-readable text summary in `content[0].text` plus `structure
    - Asserts `tools/list` returns strictly `["get_app_state", "act", "browser", "decide", "tutor"]`.
 4. **Full repository checks & standing local install**:
    - `python3 scripts/validate_distribution.py`
-   - `TMPDIR=/Volumes/eyedisk/tmp bash scripts/check.sh`
+   - `TMPDIR=/Volumes/InternalFast/tmp bash scripts/check.sh`
    - Standing local `mac-cu.app` `2.1.0` backup, build, replace (`TeamIdentifier=HY47J4787Q`, `com.kakao.mac-cu`), restart, and live MCP `initialize` + `tools/list` verification.
 
 ## 9. Decisions and Rationale

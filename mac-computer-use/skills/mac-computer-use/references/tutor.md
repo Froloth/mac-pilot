@@ -19,7 +19,7 @@ Use `tutor` when the user does the steps themselves: they want to learn where so
 
 | Field | Meaning |
 | --- | --- |
-| `title` | One imperative line (required). `detail`: up to two short lines. |
+| `title` | One imperative line (required). `detail`: supporting explanation; wraps across lines and scrolls when long. |
 | `target_label` | Control name shown in the chip and the callout `[N] <action> · <label>`. |
 | `target` | `element` (number from a current `get_app_state` read; non-protected apps), `identifier` (exact `AXIdentifier`, then case-insensitive), `title` (title/description/help, exact then substring), `role` (filter, e.g. `AXButton`, `AXCheckBox`, `AXSwitch`), `rect` (window-relative `{x,y,width,height}` points, fallback), `window_only` (highlight the window). No field: the whole window. |
 | `action_hint` | `click`, `toggle`, `type`, `select`, `menu`, `review`. `type` on a protected surface shows 직접 입력. |

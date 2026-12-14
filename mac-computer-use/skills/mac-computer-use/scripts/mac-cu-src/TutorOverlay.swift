@@ -9,6 +9,7 @@ extension TutorRGB {
 }
 private func isDark(_ appearance: NSAppearance) -> Bool { appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua }
 private final class FlippedClipView: NSClipView { override var isFlipped: Bool { true } }
+private final class FlippedDocumentView: NSView { override var isFlipped: Bool { true } }
 
 // MARK: - Spotlight
 
@@ -193,6 +194,9 @@ final class TutorPaneWindow: NSPanel {
     private let pillBox = NSView(), statusBox = NSView(), statusLabel = makeLabel(size: 12, weight: .semibold)
     private let titleLabel = makeLabel(size: 15, weight: .semibold, wrap: true)
     private let detailLabel = makeLabel(size: 12.5, color: .secondaryLabelColor, wrap: true)
+    private let detailDocument = FlippedDocumentView(), detailScroll = NSScrollView()
+    private var detailHeightConstraint: NSLayoutConstraint?
+    private var lastDetailKey: (Int, String)?
     private let checklist = NSStackView(), checklistScroll = NSScrollView()
     private var checklistHeightConstraint: NSLayoutConstraint?
     private(set) var collapseButton: FirstMouseButton!, closeButton: FirstMouseButton!, frontButton: FirstMouseButton!
@@ -206,6 +210,10 @@ final class TutorPaneWindow: NSPanel {
     }
     var statusText: String { statusLabel.stringValue }
     var checklistRowTexts: [String] { checklist.arrangedSubviews.compactMap { ($0 as? NSTextField)?.stringValue } }
+    var titleTextField: NSTextField { titleLabel }
+    var detailTextField: NSTextField { detailLabel }
+    var detailScrollView: NSScrollView { detailScroll }
+    var footerView: NSStackView { footer }
 
     init() {
         super.init(contentRect: NSRect(x: 0, y: 0, width: TutorLayout.paneWidth, height: TutorLayout.minPaneHeight),
@@ -270,8 +278,25 @@ final class TutorPaneWindow: NSPanel {
                                      statusBox.heightAnchor.constraint(greaterThanOrEqualToConstant: 28)])
         statusLabel.setAccessibilityRole(.staticText)
 
-        for l in [titleLabel, detailLabel] { l.maximumNumberOfLines = 2; l.lineBreakMode = .byTruncatingTail; l.preferredMaxLayoutWidth = TutorLayout.paneWidth - 32 }
+        for l in [titleLabel, detailLabel] {
+            l.maximumNumberOfLines = 0
+            l.lineBreakMode = .byWordWrapping
+            l.usesSingleLineMode = false
+            l.cell?.wraps = true
+            l.cell?.isScrollable = false
+        }
+        titleLabel.preferredMaxLayoutWidth = TutorLayout.paneWidth - 32
+        titleLabel.setContentCompressionResistancePriority(.required, for: .vertical)
+        titleLabel.setContentHuggingPriority(.required, for: .vertical)
         titleLabel.setAccessibilityLabel("현재 단계 안내")
+        detailLabel.setAccessibilityLabel("현재 단계 설명")
+        detailDocument.addSubview(detailLabel)
+        let detailClip = FlippedClipView(); detailClip.drawsBackground = false; detailScroll.contentView = detailClip
+        detailScroll.drawsBackground = false; detailScroll.borderType = .noBorder
+        detailScroll.hasVerticalScroller = false; detailScroll.autohidesScrollers = true
+        detailScroll.documentView = detailDocument
+        detailHeightConstraint = detailScroll.heightAnchor.constraint(equalToConstant: 0)
+        detailHeightConstraint?.isActive = true
 
         chipButton = button("◎", ax: "대상 컨트롤", #selector(tapChip))
         chipButton.isBordered = false; chipButton.wantsLayer = true; chipButton.layer?.cornerRadius = 8; chipButton.alignment = .left
@@ -294,9 +319,9 @@ final class TutorPaneWindow: NSPanel {
 
         stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 8
         stack.edgeInsets = NSEdgeInsets(top: 8, left: 16, bottom: 12, right: 12)
-        stack.setViews([top, statusBox, titleLabel, detailLabel, chipButton, checklistButton, checklistScroll, footer], in: .top)
-        for v in [top, statusBox, chipButton!, checklistScroll, footer] { v.widthAnchor.constraint(equalToConstant: TutorLayout.paneWidth - 28).isActive = true }
-        for v in [titleLabel, detailLabel] { v.widthAnchor.constraint(equalToConstant: TutorLayout.paneWidth - 32).isActive = true }
+        stack.setViews([top, statusBox, titleLabel, detailScroll, chipButton, checklistButton, checklistScroll, footer], in: .top)
+        for v in [top, statusBox, detailScroll, chipButton!, checklistScroll, footer] { v.widthAnchor.constraint(equalToConstant: TutorLayout.paneWidth - 28).isActive = true }
+        titleLabel.widthAnchor.constraint(equalToConstant: TutorLayout.paneWidth - 32).isActive = true
         stack.translatesAutoresizingMaskIntoConstraints = false; glass.addSubview(stack)
         NSLayoutConstraint.activate([stack.leadingAnchor.constraint(equalTo: glass.leadingAnchor), stack.topAnchor.constraint(equalTo: glass.topAnchor),
                                      stack.widthAnchor.constraint(equalToConstant: TutorLayout.paneWidth)])
@@ -318,15 +343,18 @@ final class TutorPaneWindow: NSPanel {
         statusBox.layer?.backgroundColor = TutorPalette.chipBackground(dark: dark).cg()
         statusBox.layer?.borderColor = TutorPalette.ring(c.tone, dark: dark).cg(alpha: 0.55); statusBox.layer?.borderWidth = 1
         titleLabel.stringValue = c.title
+        titleLabel.invalidateIntrinsicContentSize()
         detailLabel.stringValue = c.detail ?? ""
         chipButton.title = c.chipText
+        chipButton.toolTip = c.chipText
         chipButton.setAccessibilityLabel("대상 컨트롤 \(c.chipText.dropFirst(2)) · 누르면 대상 창을 앞으로 가져오고 위치를 다시 표시합니다")
         if checklist.arrangedSubviews.count != c.rows.count || checklistRowTexts != c.rows.map({ "\($0.mark) \($0.title)" }) {
             checklist.arrangedSubviews.forEach { $0.removeFromSuperview() }
             for row in c.rows {
                 let l = makeLabel("\(row.mark) \(row.title)", size: 11.5, weight: row.current ? .semibold : .regular,
                                   color: row.current ? .labelColor : .secondaryLabelColor)
-                l.lineBreakMode = .byTruncatingTail; l.widthAnchor.constraint(lessThanOrEqualToConstant: TutorLayout.paneWidth - 40).isActive = true
+                l.lineBreakMode = .byTruncatingTail; l.toolTip = row.title
+                l.widthAnchor.constraint(lessThanOrEqualToConstant: TutorLayout.paneWidth - 40).isActive = true
                 checklist.addArrangedSubview(l)
             }
         }
@@ -347,19 +375,12 @@ final class TutorPaneWindow: NSPanel {
 
     private func applyCollapse() {
         let c = content
-        statusBox.isHidden = isCollapsed; titleLabel.isHidden = isCollapsed; checklistButton.isHidden = isCollapsed; footer.isHidden = isCollapsed
-        detailLabel.isHidden = isCollapsed || c?.detail == nil
-        chipButton.isHidden = isCollapsed || c?.finished != false
+        let showDetail = !isCollapsed && c?.detail != nil
         let showChecklist = !isCollapsed && isChecklistExpanded
+        statusBox.isHidden = isCollapsed; titleLabel.isHidden = isCollapsed; checklistButton.isHidden = isCollapsed; footer.isHidden = isCollapsed
+        detailScroll.isHidden = !showDetail
+        chipButton.isHidden = isCollapsed || c?.finished != false
         checklistScroll.isHidden = !showChecklist
-        if showChecklist {
-            checklist.layoutSubtreeIfNeeded()
-            let contentHeight = ceil(checklist.fittingSize.height)
-            checklist.frame = CGRect(x: 0, y: 0, width: TutorLayout.paneWidth - 28, height: contentHeight)
-            checklistHeightConstraint?.constant = min(contentHeight, TutorLayout.checklistMaxHeight)
-        } else {
-            checklistHeightConstraint?.constant = 0
-        }
         let finished = c?.finished == true
         let recover = c?.showRecover == true
         frontButton.isHidden = !recover
@@ -373,6 +394,77 @@ final class TutorPaneWindow: NSPanel {
         collapseButton.toolTip = isCollapsed ? "펼치기" : "접기"
         checklistButton.title = isChecklistExpanded ? "단계 목록 ▾" : "단계 목록 ▸"
         checklistButton.setAccessibilityLabel(isChecklistExpanded ? "단계 목록 접기" : "단계 목록 펼치기")
+
+        // Measure non-scrollable chrome (including wrapped title and visible stack gaps) so detail and checklist share
+        // the remaining height budget without ever clipping the footer outside maxExpandedPaneHeight.
+        detailHeightConstraint?.constant = 0
+        checklistHeightConstraint?.constant = 0
+        stack.layoutSubtreeIfNeeded()
+        let chromeHeight = ceil(stack.fittingSize.height)
+        let remaining = max(0, TutorLayout.maxExpandedPaneHeight - chromeHeight)
+
+        var checklistNeeded: CGFloat = 0
+        if showChecklist {
+            checklist.layoutSubtreeIfNeeded()
+            checklistNeeded = ceil(checklist.fittingSize.height)
+        }
+        let measureDetail: (CGFloat) -> CGFloat = { width in
+            ceil(self.detailLabel.sizeThatFits(NSSize(width: width, height: .greatestFiniteMagnitude)).height) + 2
+        }
+        var detailWidth = TutorLayout.paneWidth - 32
+        var detailNeeded: CGFloat = showDetail ? measureDetail(detailWidth) : 0
+        let checklistCap = min(checklistNeeded, TutorLayout.checklistMaxHeight)
+        let detailHeight: CGFloat, checklistHeight: CGFloat
+        if showDetail && showChecklist {
+            if detailNeeded + checklistCap <= remaining {
+                detailHeight = detailNeeded; checklistHeight = checklistCap
+            } else {
+                let minDetail = min(detailNeeded, 110)
+                checklistHeight = min(checklistCap, max(min(checklistCap, 60), remaining - minDetail))
+                detailHeight = min(detailNeeded, max(44, remaining - checklistHeight))
+            }
+        } else if showDetail {
+            detailHeight = min(detailNeeded, max(44, remaining))
+            checklistHeight = 0
+        } else if showChecklist {
+            detailHeight = 0
+            checklistHeight = min(checklistCap, max(44, remaining))
+        } else {
+            detailHeight = 0; checklistHeight = 0
+        }
+
+        if showDetail {
+            var needsScroll = detailNeeded > detailHeight + 0.5
+            if needsScroll && detailScroll.scrollerStyle == .legacy {
+                detailWidth = TutorLayout.paneWidth - 48
+                detailNeeded = measureDetail(detailWidth)
+                needsScroll = detailNeeded > detailHeight + 0.5
+            }
+            let wasScrollable = detailScroll.hasVerticalScroller
+            detailScroll.hasVerticalScroller = needsScroll
+            detailDocument.frame = CGRect(x: 0, y: 0, width: detailWidth, height: max(detailNeeded, detailHeight))
+            detailLabel.frame = CGRect(x: 0, y: 0, width: detailWidth, height: detailNeeded)
+            detailHeightConstraint?.constant = detailHeight
+            let key = c.map { ($0.stepIndex, $0.detail ?? "") }
+            let changed = key?.0 != lastDetailKey?.0 || key?.1 != lastDetailKey?.1
+            lastDetailKey = key
+            if changed {
+                detailScroll.contentView.setBoundsOrigin(.zero)
+                detailScroll.reflectScrolledClipView(detailScroll.contentView)
+            }
+            if needsScroll && (changed || !wasScrollable) { detailScroll.flashScrollers() }
+        } else {
+            detailScroll.hasVerticalScroller = false
+            detailHeightConstraint?.constant = 0
+            if c?.detail == nil { lastDetailKey = nil }
+        }
+        if showChecklist {
+            checklist.frame = CGRect(x: 0, y: 0, width: TutorLayout.paneWidth - 28, height: checklistNeeded)
+            checklistHeightConstraint?.constant = checklistHeight
+        } else {
+            checklistHeightConstraint?.constant = 0
+        }
+
         stack.layoutSubtreeIfNeeded()
         let rawHeight = max(TutorLayout.minPaneHeight, ceil(stack.fittingSize.height))
         let height = isCollapsed ? TutorLayout.collapsedHeight : min(rawHeight, TutorLayout.maxExpandedPaneHeight)
@@ -380,6 +472,7 @@ final class TutorPaneWindow: NSPanel {
             let top = frame.maxY
             place(CGRect(x: frame.minX, y: top - height, width: TutorLayout.paneWidth, height: height))
         }
+        glass.layoutSubtreeIfNeeded()
     }
 
     /// Programmatic placement; only user drags are reported as `.moved`.

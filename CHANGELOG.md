@@ -1,18 +1,16 @@
 # Changelog
 
-## Unreleased
+## 3.0.0 — 2026-12-14
 
+mac-computer-use 3.0.0. 호환성이 깨지는 변경이다.
+
+- `tutor` 패널에서 제목(`title`)과 설명(`detail`)의 2줄 말줄임 제한을 제거하고 자동 줄바꿈과 스크롤 영역을 추가했다. 설명이 길어도 패널 최대 높이(`460pt`) 안에서 하단 버튼이 잘리지 않으며, `detail` 최대 길이를 2,000자(`title` 240자)로 넓혔다.
 - 원격 승인 브로커를 kc-secret에서 RemoteSudo로 바꿨다. kc-secret은 더 이상 배포하지 않고 RemoteSudo가 그 역할을 맡는다.
   - mac-cu는 같은 팀(`HY47J4787Q`)의 RemoteSudo Mac 앱(`dev.oozoofrog.RemoteSudoMac`)이 연 소켓에만 승인을 요청한다. 이전 앱의 서명 식별자는 받지 않는다.
   - 소켓 경로(`~/Library/Application Support/kc-secret/ipc.sock`)와 요청·응답 형식(`authorize_action`, `consume_action`)은 RemoteSudo에서도 같다.
   - RemoteSudo Mac 앱 화면(번들 ID와 앱 이름)을 보호 대상에 넣었다. `get_app_state`와 `act`는 승인 앱을 읽거나 조작하지 않는다.
   - 오류 문구의 kc-secret을 RemoteSudo로 바꿨다.
 - 저장소 라이선스를 MIT에서 GNU GPL v3.0으로 바꿨다. 2.3.0까지의 릴리스는 MIT로 배포됐고, 원본(BrickleRex) 코드 부분은 MIT 라이선스와 저작자 표시를 유지한다.
-
-## 3.0.0 — 2026-12-12
-
-mac-computer-use 3.0.0. 호환성이 깨지는 변경이다.
-
 - mac-cu는 화면·페이지·텍스트를 제어하는 에이전트 외의 서비스로 보내지 않는다. 이를 위해 OpenAI로 내용을 보내던 기능을 모두 제거했다.
   - MCP `decide` 도구를 제거했다. 호출하면 `Unknown tool decide.`를 돌려준다.
   - `act`와 `browser`의 `verify` 인자를 제거했다. 스키마에 없고, 넘겨도 무시한다.
