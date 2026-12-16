@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 3.2.0 — 2026-12-16
+
+mac-computer-use 3.2.0.
 
 - 데스크톱 컴패니언 앱용 단방향 상태 채널 Companion Protocol v1(`docs/design/companion-protocol-v1.md`)을 추가했다. 메뉴 막대 데몬만 `~/Library/Application Support/mac-cu/companion-v1.sock`(상위 폴더 `0700`, 소켓 `0600`)을 열고, 같은 사용자이면서 팀 `HY47J4787Q`·식별자 `com.froloth.pacepup`로 Apple 서명된(ad-hoc 제외) 구독자에게만 상태를 보낸다.
   - 보내는 정보는 활동 종류(`idle`·`queued`·`observing`·`operating`·`foreground`·`tutor`·`approval`·`protected`), 위험 표시, 대기 여부, 결과 펄스(`completed`·`failed`·`takeover`·`killswitch`), 튜터 단계 번호·상태, 피해야 할 화면 사각형뿐이다. 입력 문자열, 접근성 값·제목, 앱·창 이름, 번들 ID, PID, URL, 세션·에이전트 이름, 목표, 튜터 문구는 보내지 않는다.
