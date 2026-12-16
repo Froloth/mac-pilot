@@ -21,6 +21,8 @@ final class DesktopFocus {
     let originalPointer = CGEvent(source: nil)?.location, target: AXUIElement?, statusItem: AXUIElement?
     private(set) var popover: AXUIElement?, deadline: DispatchTime?
     private let lock = NSLock(), releaseLock = NSLock()
+    /// Companion `foreground` scope, entered before the target is raised and ended after held inputs are released.
+    private var companion = CompanionScopeToken.inert, companionOutcome = CompanionOutcome.none
     private var interruption: String?, workspaceObserver: NSObjectProtocol?, axObserver: AXObserver?, observedWindow: AXUIElement?
     /// Buttons and keys this chain pressed and has not released, guarded by `lock`. `inputsReleased` refuses later posts.
     private var held = HeldInputTracker(), inputsReleased = false, inputTap: InputEventTap?
@@ -37,8 +39,8 @@ final class DesktopFocus {
     }
     var hasInterrupted: Bool { lock.withLock { interruption != nil } }
     private var interruptionReason: String? { lock.withLock { interruption } }
-    private func invalidate(_ reason: String) {
-        if lock.withLock({ guard interruption == nil else { return false }; interruption = reason; return true }) {
+    private func invalidate(_ reason: String, outcome: CompanionOutcome = .none) {
+        if lock.withLock({ guard interruption == nil else { return false }; interruption = reason; companionOutcome = outcome; return true }) {
             handleQueue.async { [weak self] in if let self, desktopHold === self { closeDesktopFocus(self, restore: false) } }
         }
     }
@@ -60,7 +62,8 @@ final class DesktopFocus {
             // The user's own key, click, scroll, drag, pointer move or Esc twice ends the chain without restoring focus.
             let tap = InputEventTap(tolerance: desktopPointerTolerance) { [weak self] decision in
                 switch decision {
-                case .killswitch(let reason), .userTakeover(let reason): self?.invalidate(reason)
+                case .killswitch(let reason): self?.invalidate(reason, outcome: .killswitch)
+                case .userTakeover(let reason): self?.invalidate(reason, outcome: .takeover)
                 case .ignore: break
                 }
             }
@@ -119,6 +122,19 @@ final class DesktopFocus {
         if Thread.isMainThread { inputTap?.stop(); inputTap = nil }
         releaseHeldInputs()
     }
+    /// Publishes `foreground` with the target window frame. Called once, before the target is raised.
+    func beginCompanion() {
+        guard lock.withLock({ companion == .inert }) else { return }
+        let token = CompanionBridge.shared.begin(.foreground, avoid: target.flatMap(frame).map { [$0] } ?? [])
+        lock.withLock { companion = token }
+    }
+    private func endCompanion() {
+        let (token, outcome) = lock.withLock { () -> (CompanionScopeToken, CompanionOutcome) in
+            defer { companion = .inert }; return (companion, companionOutcome)
+        }
+        CompanionBridge.shared.end(token, outcome: outcome)
+    }
+    deinit { CompanionBridge.shared.end(companion) }
     func finish(restore: Bool) -> Bool {
         onMain {
             if let o = workspaceObserver { NSWorkspace.shared.notificationCenter.removeObserver(o) }
@@ -127,6 +143,7 @@ final class DesktopFocus {
             (workspaceObserver, axObserver, inputTap) = (nil, nil, nil)
         }
         releaseHeldInputs()
+        endCompanion()
         guard restore, !hasInterrupted, frontmostPID() == session.pid, expectedWindow(focusedWindow(session.root)) else { return false }
         if let originalPointer { CGWarpMouseCursorPosition(originalPointer) }
         guard let previous, previous.processIdentifier != session.pid else { return true }
@@ -205,6 +222,7 @@ func acquireDesktopFocus(session: Session, owner: AgentSession, chain: String?, 
     try axCheck(admission == nil || admission?.window == held.target, "The background attempt window changed. Inspect the current target before sending input.")
     desktopHold = held; shutdownFocusLock.withLock { shutdownFocus = held }
     _ = coordination.acquire(resource: .desktopFocus, holder: owner.coordinationHolder(tool: "act", purpose: session.name), waitSeconds: 0)
+    held.beginCompanion()
     do {
         if frontmostPID() != session.pid { bringToFront(session, window: held.target) }
         try held.validate(); try held.watch(); try held.validate(); if held.id != nil { held.renew() }
@@ -335,6 +353,7 @@ func desktopTool(_ name: String, _ args: [String: Any], screenshot: Bool, guides
         if let chain { try axCheck(chain != "begin", "Observation needs an existing chain ID."); try guardDesktopAct(chain, session: target, owner: client) }
         // A filtered read never moves this client's delta baseline and never counts as a foreground-retry readback.
         let query = args.str("query")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let observing = CompanionBridge.shared.begin(.observing); defer { CompanionBridge.shared.end(observing) }
         let content = try state(of: target, screenshot: screenshot, guides: guides, delta: false, commit: query.isEmpty, query: query)
         let captureID = target.issuedCaptureID
         desktopRecordSnapshot(client, target, observed: query.isEmpty)

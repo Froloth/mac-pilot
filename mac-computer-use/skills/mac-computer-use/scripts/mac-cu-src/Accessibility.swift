@@ -22,6 +22,12 @@ func axCredentialProbe(_ readAX: @escaping (AXUIElement, String) -> CFTypeRef? =
 private func checkNotCredential(_ node: AXUIElement?, readAX: (AXUIElement, String) -> CFTypeRef?) throws {
     try withoutActuallyEscaping(readAX) { try axCheck(credentialSheet(containing: node, axCredentialProbe($0)) == nil, credentialSheetRefusal) }
 }
+/// Refusals that mark a protected surface for the companion (protected target, secure field, credential sheet). Only the
+/// fact of the refusal is published, as a `protected` pulse without geometry.
+func companionIsProtectedRefusal(_ message: String) -> Bool {
+    message == credentialSheetRefusal || message.contains("secure text field")
+        || message.hasPrefix("OS security, system settings, and approval surfaces")
+}
 /// Secure focus refuses on every call. With `full`, the focused element must also sit outside a credential sheet (or a modal
 /// one on the focused window) and, for background input, inside the window the caller observed.
 @discardableResult private func checkFocusedTextInput(_ session: Session, readAX: (AXUIElement, String) -> CFTypeRef?, full: Bool = false) throws -> AXUIElement? {
@@ -740,6 +746,10 @@ func act(_ actions: [[String: Any]], session: Session, foreground asked: Bool, s
     let foreground = asked || inputMode == "foreground" || chain != nil || desktopHold?.popover != nil
     let steps = modes()["show"] == "steps", pid = session.pid
     let previous = frontmostPID().flatMap(NSRunningApplication.init(processIdentifier:))
+    // Companion `operating` around the whole act (geometry: the window get_app_state read). Ends on every path.
+    let companion = CompanionBridge.shared.begin(.operating, avoid: session.stateWindow.flatMap(frame).map { [$0] } ?? [])
+    var companionOutcome = CompanionOutcome.failed
+    defer { CompanionBridge.shared.end(companion, outcome: companionOutcome) }
     let held = try foreground ? acquireDesktopFocus(session: session, owner: client, chain: chain, action: actions.first, admission: admission) : nil
     var log: [String] = [], failed: String?, completed = 0, returned = false, failedStale = false, failedChanged = false
     realDesktopInput = held; defer { realDesktopInput = nil; if !returned, let held { closeDesktopFocus(held) } }
@@ -758,7 +768,9 @@ func act(_ actions: [[String: Any]], session: Session, foreground asked: Bool, s
         } catch let e as ToolError {
             failed = e.message; failedStale = e.stale; failedChanged = desktopEffects != mark
         }
-        if let risk, failed == nil || failedChanged, !advisoryRisks.contains(risk) { advisoryRisks.append(risk) }
+        if let risk, failed == nil || failedChanged, !advisoryRisks.contains(risk) {
+            advisoryRisks.append(risk); CompanionBridge.shared.update(companion, risk: .caution)
+        }
         if failed != nil { break }
     }
     if steps { showStep(failed == nil ? "끝 · 동작 \(shown.count)개" : "멈춤 · 동작이 실패함", goal: goal, pid: pid) }
@@ -799,6 +811,8 @@ func act(_ actions: [[String: Any]], session: Session, foreground asked: Bool, s
     content[0]["text"] = (log + (failed.map { ["Stopped: \($0)"] } ?? [])).joined(separator: "\n") + "\n\n" + (content[0].str("text") ?? "")
     var result: [String: Any] = ["content": content, "structuredContent": details]
     if failed != nil { result["isError"] = true }; returned = true
+    companionOutcome = failed == nil ? .completed : .failed
+    if let failed, companionIsProtectedRefusal(failed) { CompanionBridge.shared.pulseProtected() }
     // Individual AX readbacks cannot verify the intended effect of an entire act.
     guard failed != nil else { return withEffect(result, .unverifiable) }
     if completed > 0 || failedChanged { return withEffect(result, .partial) }

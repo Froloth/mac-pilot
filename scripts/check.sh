@@ -38,6 +38,10 @@ swiftc -parse-as-library "$src/InputSafety.swift" "$src/KeyboardLayout.swift" "$
 isolated "$out/input-safety"
 swiftc -parse-as-library "$src/ElementGuard.swift" "$tests/element-guard-selfcheck.swift" -o "$out/element-guard"
 isolated "$out/element-guard"
+# Companion Protocol v1: codec, privacy projection, scope reduction, peer policy and socketpair/listener publisher.
+# The listener binds only under a fresh TMPDIR directory; the daemon's companion-v1.sock is never touched.
+swiftc -parse-as-library "$src/CompanionProtocol.swift" "$src/CompanionPublisher.swift" "$tests/companion-selfcheck.swift" -o "$out/companion"
+isolated "$out/companion" "$src"
 python3 -B "$tests/desktop-e2e/run.py" --build-only --output-parent "$out"
 # mac-tutor: pure model/layout/security rules headlessly (plus a source scan of the Tutor files), then the pane and
 # spotlight panels offscreen under the bounded watchdog. Neither links the runtime, so no AX read or target app is involved.

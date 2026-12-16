@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- 데스크톱 컴패니언 앱용 단방향 상태 채널 Companion Protocol v1(`docs/design/companion-protocol-v1.md`)을 추가했다. 메뉴 막대 데몬만 `~/Library/Application Support/mac-cu/companion-v1.sock`(상위 폴더 `0700`, 소켓 `0600`)을 열고, 같은 사용자이면서 팀 `HY47J4787Q`·식별자 `com.froloth.pacepup`로 Apple 서명된(ad-hoc 제외) 구독자에게만 상태를 보낸다.
+  - 보내는 정보는 활동 종류(`idle`·`queued`·`observing`·`operating`·`foreground`·`tutor`·`approval`·`protected`), 위험 표시, 대기 여부, 결과 펄스(`completed`·`failed`·`takeover`·`killswitch`), 튜터 단계 번호·상태, 피해야 할 화면 사각형뿐이다. 입력 문자열, 접근성 값·제목, 앱·창 이름, 번들 ID, PID, URL, 세션·에이전트 이름, 목표, 튜터 문구는 보내지 않는다.
+  - 앱 승인 대기(`approval`)와 보호 대상·보안 필드·자격 증명 시트 거부, 보호 화면 위 튜터(`protected`)는 위치·단계 수 없이 보낸다.
+  - 전용 직렬 큐와 비차단 소켓으로 동작하며, 위치만 바뀐 상태는 초당 최대 10회로 합치고, 느리거나 끊긴 구독자는 작업 큐를 막지 않고 끊는다. RemoteSudo 승인 경로와 포그라운드 검증 규칙은 바꾸지 않았다.
+- `scripts/check.sh`에 `companion-selfcheck`(인코딩·엄격한 디코딩·4바이트 프레이밍·개인정보 투영·범위 토큰 우선순위·피어 정책·socketpair/리스너 배압 검사)를 추가했다.
+
 ## 3.1.0 — 2026-12-16
 
 mac-computer-use 3.1.0.

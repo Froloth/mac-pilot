@@ -502,6 +502,37 @@ final class TutorRuntime {
             if spotlight.model != model { spotlight.render(model) }
             if !spotlight.isVisible { spotlight.orderFrontRegardless() }
         } else if spotlight.isVisible { spotlight.hideSpotlight() }
+        publishCompanion(e, tone: content.tone, window: win, target: target, paneAppKit: pane.frame, primaryHeight: primaryHeight)
+    }
+
+    /// Companion `tutor`: tone, progress and resolution only, never copy, app or window names. Avoid rectangles cover the
+    /// target window, the spotlight target and the placed pane (AppKit frame flipped back to top-left points). A protected
+    /// surface is published as `protected` with no geometry or counts.
+    private func publishCompanion(_ e: TutorEngine, tone: TutorTone, window: CGRect?, target: CGRect?, paneAppKit: CGRect, primaryHeight: CGFloat) {
+        guard let resolution = e.state.resolution, !e.state.steps.isEmpty else { return }
+        let summary = CompanionTutorSummary(
+            tone: companionTone(tone), stepVerified: e.currentStep.status == .verified, completed: e.state.status == .completed,
+            resolution: companionResolution(resolution), current: min(e.state.current + 1, e.state.steps.count), total: e.state.steps.count)
+        let pane = CGRect(x: paneAppKit.minX, y: primaryHeight - paneAppKit.maxY, width: paneAppKit.width, height: paneAppKit.height)
+        let frames = [window, target, primaryHeight > 0 ? pane : nil].compactMap { $0 }
+        CompanionBridge.shared.setTutor(summary, protectedSurface: e.state.protectedSurface, avoid: frames)
+    }
+    private func companionTone(_ tone: TutorTone) -> CompanionTutorTone {
+        switch tone {
+        case .active: .active
+        case .verified: .verified
+        case .protected: .protected
+        case .warning: .warning
+        }
+    }
+    private func companionResolution(_ r: TutorResolutionState) -> CompanionTutorResolution {
+        switch r {
+        case .focused: .focused
+        case .windowOnly: .windowOnly
+        case .offscreen: .offscreen
+        case .windowHidden: .windowHidden
+        case .targetNotFound: .targetNotFound
+        }
     }
 
     private func makePane() -> TutorPaneWindow {
@@ -525,6 +556,7 @@ final class TutorRuntime {
     }
 
     private func closeWindows() {
+        CompanionBridge.shared.clearTutor()
         if let observer { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
         observer = nil
         spotlight?.hideSpotlight(); spotlight?.close(); spotlight = nil

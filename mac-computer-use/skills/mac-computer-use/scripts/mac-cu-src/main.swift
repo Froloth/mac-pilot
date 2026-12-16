@@ -72,7 +72,12 @@ func approve(_ name: String, bundleID: String?) throws {
         return (RemoteSudoBrokerClient(), nil)
     }, allowed: alwaysAllowed, save: { saveAlwaysAllowed(name, bundleID: bundleID) },
        focusBusy: { client.map { desktopFocusBusy(owner: $0) } ?? false },
-       askLocal: { askUser(app: name, bundleID: bundleID, cancellation: $0) })
+       askLocal: { cancellation in
+           // Companion `approval` (no geometry) only while the local dialog / RemoteSudo race is actually waiting.
+           let companion = CompanionBridge.shared.begin(.approval)
+           defer { CompanionBridge.shared.end(companion) }
+           return askUser(app: name, bundleID: bundleID, cancellation: cancellation)
+       })
 }
 
 // MARK: - Tool schemas
@@ -196,6 +201,7 @@ func callTool(_ name: String, _ args: [String: Any]) -> [String: Any] {
         default: throw ToolError("Unknown tool \(name).")
         }
     } catch let e as ToolError {
+        if ["get_app_state", "act"].contains(name), companionIsProtectedRefusal(e.message) { CompanionBridge.shared.pulseProtected() }
         // A read-only follow-up only for a stale target of an ordinary background act; never for protected
         // targets, user denials, chains or receipt-gated foreground retries.
         let app = args.str("app") ?? "", actions = args.dicts("actions") ?? []

@@ -203,6 +203,7 @@ func quitDaemon() -> Never {
     releaseActiveDesktopFocusOnShutdown()
     TutorRuntime.shared.stopAll()
     coordination.releaseAll(sessionID: "")
+    CompanionBridge.shared.stop()
     if Bundle.main.bundleIdentifier == daemonBundleID { unlink(daemonSocket.path) }
     exit(0)
 }
@@ -228,7 +229,15 @@ func runDaemon() -> Never {
     _ = resolveLayoutKey(for: "a") // warm keyboard layout cache on the main thread before worker threads call it
     if let path = Bundle.main.path(forResource: "AppIcon", ofType: "icns") { NSApp.applicationIconImage = NSImage(contentsOfFile: path) }
     menuBar = MenuBar(); NSApp.delegate = menuBar
-    coordination.onChange = { DispatchQueue.main.async { menuBar?.refreshStatus() } }
+    // Companion Protocol v1 (one-way, authenticated subscriber only). Its queue never blocks handleQueue.
+    CompanionBridge.shared.start()
+    coordination.onChange = {
+        DispatchQueue.main.async {
+            menuBar?.refreshStatus()
+            // Counted from a snapshot taken outside the coordination lock; only the boolean leaves the process.
+            CompanionBridge.shared.setQueued(coordination.snapshot().totalWaiters > 0)
+        }
+    }
     NSApplication.shared.run(); quitDaemon()
 }
 
