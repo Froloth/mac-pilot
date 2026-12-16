@@ -24,7 +24,7 @@ private func checkNotCredential(_ node: AXUIElement?, readAX: (AXUIElement, Stri
 }
 /// Secure focus refuses on every call. With `full`, the focused element must also sit outside a credential sheet (or a modal
 /// one on the focused window) and, for background input, inside the window the caller observed.
-private func checkFocusedTextInput(_ session: Session, readAX: (AXUIElement, String) -> CFTypeRef?, full: Bool = false) throws {
+@discardableResult private func checkFocusedTextInput(_ session: Session, readAX: (AXUIElement, String) -> CFTypeRef?, full: Bool = false) throws -> AXUIElement? {
     let appElement = AXUIElementCreateApplication(session.app.processIdentifier)
     var found: AXUIElement?
     for root in [session.root, appElement] {
@@ -33,7 +33,7 @@ private func checkFocusedTextInput(_ session: Session, readAX: (AXUIElement, Str
             found = found ?? focused
         }
     }
-    guard full else { return }
+    guard full else { return found }
     try checkNotCredential(found, readAX: readAX)
     try withoutActuallyEscaping(readAX) { ra in
         let probe = axCredentialProbe(ra)
@@ -41,9 +41,10 @@ private func checkFocusedTextInput(_ session: Session, readAX: (AXUIElement, Str
             try axCheck(!([w] + probe.children(w)).contains { isCredentialSheet($0, probe) }, credentialSheetRefusal)
         }
     }
-    guard realDesktopInput == nil, let observed = session.stateWindow else { return }
+    guard realDesktopInput == nil, let observed = session.stateWindow else { return found }
     let inWindow = found.map { belongsToWindow($0, observed) } ?? (frontWindow(of: session) == observed)
     if !inWindow { throw ToolError("Keyboard focus left the window read by get_app_state. Read it again before typing.", stale: true) }
+    return found
 }
 func attribute(_ el: AXUIElement, _ name: String) -> CFTypeRef? {
     if name == kAXValueAttribute, secureField(el) { return nil }
@@ -79,13 +80,29 @@ func actionLabel(_ a: String) -> String { a.hasPrefix("AX") ? String(a.dropFirst
 func isSettable(_ el: AXUIElement, _ name: String) -> Bool {
     var s = DarwinBoolean(false); return AXUIElementIsAttributeSettable(el, name as CFString, &s) == .success && s.boolValue
 }
-func frame(_ el: AXUIElement) -> CGRect? {
+func frame(_ el: AXUIElement) -> CGRect? { frame(el, readAX: rawAXAttribute) }
+private func frame(_ el: AXUIElement, readAX: (AXUIElement, String) -> CFTypeRef?) -> CGRect? {
     var o = CGPoint.zero, sz = CGSize.zero
-    guard let p = attribute(el, kAXPositionAttribute), let s = attribute(el, kAXSizeAttribute),
+    guard let p = readAX(el, kAXPositionAttribute), let s = readAX(el, kAXSizeAttribute),
           CFGetTypeID(p) == AXValueGetTypeID(), CFGetTypeID(s) == AXValueGetTypeID(),
           AXValueGetValue(p as! AXValue, .cgPoint, &o), AXValueGetValue(s as! AXValue, .cgSize, &sz) else { return nil }
     return CGRect(origin: o, size: sz)
 }
+func snapshotElement(_ node: AXUIElement, readAX: (AXUIElement, String) -> CFTypeRef? = rawAXAttribute) -> ElementSnapshot {
+    let role = readAX(node, kAXRoleAttribute) as? String, subrole = readAX(node, kAXSubroleAttribute) as? String
+    return snapshotElement(node, role: role, secure: secureField(role: role, subrole: subrole), readAX: readAX)
+}
+
+private func snapshotElement(_ node: AXUIElement, role: String?, secure: Bool,
+                             readAX: (AXUIElement, String) -> CFTypeRef?) -> ElementSnapshot {
+    ElementSnapshot(role: role ?? "AXUnknown",
+                    title: secure ? nil : readAX(node, kAXTitleAttribute) as? String,
+                    description: secure ? nil : readAX(node, kAXDescriptionAttribute) as? String,
+                    identifier: secure ? nil : readAX(node, kAXIdentifierAttribute) as? String,
+                    frame: frame(node, readAX: readAX),
+                    enabled: (readAX(node, kAXEnabledAttribute) as? NSNumber)?.boolValue ?? true)
+}
+
 func focus(_ el: AXUIElement) {
     if ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"].contains(axRole(el) ?? ""), isSettable(el, kAXFocusedAttribute) {
         axSet(el, kAXFocusedAttribute, kCFBooleanTrue)
@@ -107,12 +124,14 @@ final class Session {
     var stateRevision = UUID(), stateWindow: AXUIElement?, stateBounds: CGRect?, opened: Date?, screenshotScale: CGFloat = 1
     /// Element numbers stay the same across reads of one window; a different window numbers from 0 again.
     var elementByID: [Int: AXUIElement] = [:], nextElementID = 0, numberedWindow: AXUIElement?
+    var elementSnapshots: [Int: ElementSnapshot] = [:]
     /// The canonical tree last shown to each MCP client; act sends changes against that client's baseline.
     var lastRenderedByClient: [UUID: (window: AXUIElement?, lines: [RenderedLine])] = [:]
     var elements: [AXUIElement] {
         get { (0..<((elementByID.keys.max() ?? -1) + 1)).map { elementByID[$0] ?? missingElement } }
         set {
             elementByID = [:]; for (i, e) in newValue.enumerated() where !CFEqual(e, missingElement) { elementByID[i] = e }
+            elementSnapshots = elementByID.mapValues { snapshotElement($0) }
             nextElementID = max(nextElementID, newValue.count)
         }
     }
@@ -234,7 +253,7 @@ func resolveMenu(_ path: [String], session: Session) throws -> AXUIElement {
 
 /// Roles whose only action is Press; their lines omit `[Press]`, and `[]` marks one without any action.
 let impliedPressRoles: Set<String> = ["AXButton", "AXMenuItem", "AXCheckBox", "AXRadioButton", "AXPopUpButton"]
-struct TreeRow { let node: AXUIElement, indent: Int, parent: Int?, body: String }
+struct TreeRow { let node: AXUIElement, snapshot: ElementSnapshot, indent: Int, parent: Int?, body: String }
 
 /// `parent` is the index in `rows` of the nearest shown ancestor.
 func render(_ node: AXUIElement, indent: Int = 0, depth: Int = 0, parent: Int? = nil, includeChildren: Bool = true, rows: inout [TreeRow]) {
@@ -242,10 +261,11 @@ func render(_ node: AXUIElement, indent: Int = 0, depth: Int = 0, parent: Int? =
     let rawRole = rawAXAttribute(node, kAXRoleAttribute), rawSubrole = rawAXAttribute(node, kAXSubroleAttribute)
     let secure = secureField(role: rawRole as? String, subrole: rawSubrole as? String)
     let role = axText(rawRole) ?? "AXUnknown", subrole = axText(rawSubrole)
-    let title = secure ? nil : string(node, kAXTitleAttribute)
+    let snapshot = snapshotElement(node, role: rawRole as? String, secure: secure, readAX: rawAXAttribute)
+    let title = axText(snapshot.title as CFString?)
     let fields: [(String, String?)] = secure ? [("value", "[REDACTED:secure_field]")] : [
-        ("id", string(node, kAXIdentifierAttribute)),
-        ("desc", string(node, kAXDescriptionAttribute).flatMap { $0 == title ? nil : $0 }),
+        ("id", axText(snapshot.identifier as CFString?)),
+        ("desc", axText(snapshot.description as CFString?).flatMap { $0 == title ? nil : $0 }),
         ("value", role == "AXScrollBar" ? nil : axText(rawAXAttribute(node, kAXValueAttribute)).flatMap { $0 == title ? nil : $0 }),
         ("placeholder", string(node, kAXPlaceholderValueAttribute))]
     let actions = actionNames(node).filter { !quietActions.contains($0) }
@@ -256,10 +276,11 @@ func render(_ node: AXUIElement, indent: Int = 0, depth: Int = 0, parent: Int? =
             + fields.compactMap { k, v in v.map { "\(k)=\"\($0)\"" } }
         if !impliedPressRoles.contains(role) { if !actions.isEmpty { parts.append("[" + actions.map(actionLabel).joined(separator: ",") + "]") } }
         else if actions != ["AXPress"] { parts.append("[" + actions.map(actionLabel).joined(separator: ",") + "]") }
-        parts += [(kAXEnabledAttribute, false, "disabled"), (kAXFocusedAttribute, true, "focused"), (kAXSelectedAttribute, true, "selected")]
+        if !snapshot.enabled { parts.append("disabled") }
+        parts += [(kAXFocusedAttribute, true, "focused"), (kAXSelectedAttribute, true, "selected")]
             .compactMap { flag(node, $0.0) == $0.1 ? $0.2 : nil }
         if !secure, isSettable(node, kAXValueAttribute) { parts.append("editable") }
-        rows.append(TreeRow(node: node, indent: indent, parent: parent, body: parts.joined(separator: " ")))
+        rows.append(TreeRow(node: node, snapshot: snapshot, indent: indent, parent: parent, body: parts.joined(separator: " ")))
         childIndent += 1; childParent = rows.count - 1
     }
     if includeChildren, !secure { children(node).forEach { render($0, indent: childIndent, depth: depth + 1, parent: childParent, rows: &rows) } }
@@ -271,11 +292,12 @@ private func number(_ rows: [TreeRow], window: AXUIElement?, session s: Session)
     var reuse: [AXUIElement: Int] = [:], map: [Int: AXUIElement] = [:]
     if same { for (id, e) in s.elementByID { reuse[e] = id } }
     else { s.nextElementID = 0; s.lastRenderedByClient.removeAll() }
+    var snapshots: [Int: ElementSnapshot] = [:]
     let ids = rows.map { row -> Int in
         let id = reuse.removeValue(forKey: row.node) ?? { defer { s.nextElementID += 1 }; return s.nextElementID }()
-        map[id] = row.node; return id
+        map[id] = row.node; snapshots[id] = row.snapshot; return id
     }
-    s.elementByID = map; s.numberedWindow = window; return ids
+    s.elementByID = map; s.elementSnapshots = snapshots; s.numberedWindow = window; return ids
 }
 
 private func shortLine(_ line: String) -> String {
@@ -341,7 +363,7 @@ func state(of session: Session, screenshot: Bool, guides: Bool, delta: Bool, com
             + (changes.isEmpty ? ["No change."] : ["Changes (other numbers stay valid; get_app_state or tree:\"full\" gives full tree):"] + changes)
         if short.joined(separator: "\n").count < (header + lines).joined(separator: "\n").count { (header, lines) = (short, []) }
     }
-    let bounds = session.stateBounds ?? .zero, frames: [CGRect?] = guides ? rows.prefix(windowCount).map { frame($0.node) } : []
+    let bounds = session.stateBounds ?? .zero, frames: [CGRect?] = guides ? rows.prefix(windowCount).map(\.snapshot.frame) : []
     let allBoxes = guideBoxes(frames, within: bounds, numbers: Array(ids.prefix(windowCount))), boxes = Array(allBoxes.prefix(maxGuideBoxes))
     let shot = screenshot ? captureWindow(session: session, window: window, guides: guides ? boxes : nil) : nil, jpeg = shot?.jpeg
     if let shot, shot.verified, let clientID, let bounds = session.stateBounds {
@@ -409,19 +431,34 @@ let modifierFlags: [String: CGEventFlags] = [
 let setWindowLocation = dlsym(dlopen(nil, RTLD_NOW), "CGEventSetWindowLocation")
     .map { unsafeBitCast($0, to: (@convention(c) (CGEvent, CGPoint) -> Void).self) }
 
+func macCuEventSourceForPosting() -> CGEventSource? { makeMacCuEventSource() }
+func macCuKeyLookup(_ ch: Character) -> (code: CGKeyCode, extraFlags: CGEventFlags)? {
+    if let resolved = resolveLayoutKey(for: ch) { return (resolved.code, resolved.extraFlags) }
+    if let lower = ch.lowercased().first, lower != ch, let resolved = resolveLayoutKey(for: lower) {
+        return (resolved.code, resolved.extraFlags.union(ch.isUppercase ? .maskShift : []))
+    }
+    if let lower = ch.lowercased().first, let code = characterKeys[lower] {
+        return (code, ch.isUppercase ? .maskShift : [])
+    }
+    return nil
+}
+
 func deliver(_ event: CGEvent, to pid: pid_t) throws {
+    tagMacCuEvent(event)
     if let owner = realDesktopInput { try owner.post(event); desktopEffects += 1; return }
     if event.type != .keyDown && event.type != .keyUp,
        let win = windowList(.optionOnScreenOnly, pid: pid).first(where: { windowBounds($0)?.contains(event.location) == true }),
        let number = win[kCGWindowNumber as String] as? Int64, let bounds = windowBounds(win) {
         event.setIntegerValueField(CGEventField(rawValue: 51)!, value: number)
+        event.setIntegerValueField(CGEventField(rawValue: 91)!, value: number) // mouseEventWindowUnderMousePointer
+        event.setIntegerValueField(CGEventField(rawValue: 92)!, value: number) // mouseEventWindowUnderMousePointerThatCanHandleThisEvent
         setWindowLocation?(event, CGPoint(x: event.location.x - bounds.minX, y: event.location.y - bounds.minY))
     }
     event.postToPid(pid); desktopEffects += 1
 }
 func postKey(_ code: CGKeyCode, character: String?, flags: CGEventFlags, pid: pid_t) throws {
     for down in [true, false] {
-        guard let ev = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down) else { continue }
+        guard let ev = CGEvent(keyboardEventSource: macCuEventSourceForPosting(), virtualKey: code, keyDown: down) else { continue }
         ev.flags = flags; if let u = character.map({ Array($0.utf16) }) { ev.keyboardSetUnicodeString(stringLength: u.count, unicodeString: u) }
         try deliver(ev, to: pid); usleep(8_000)
     }
@@ -432,14 +469,23 @@ func pressKey(_ combo: String, pid: pid_t) throws {
     let key = try axNeed(parts.popLast().flatMap { $0.isEmpty ? nil : $0 }, "No key in \"\(combo)\".")
     var flags = CGEventFlags(); for name in parts { flags.insert(try axNeed(modifierFlags[name.lowercased()], "Unknown modifier \"\(name)\".")) }
     if let code = namedKeys[key.lowercased()] { try postKey(code, character: nil, flags: flags, pid: pid) }
-    else if key.count == 1, let ch = key.lowercased().first { try postKey(characterKeys[ch] ?? 0, character: key, flags: flags, pid: pid) }
+    else if key.count == 1, let ch = key.lowercased().first {
+        if let lookup = macCuKeyLookup(ch) {
+            try postKey(lookup.code, character: key, flags: flags.union(lookup.extraFlags), pid: pid)
+        } else if !flags.isEmpty {
+            throw ToolError("Unknown key \"\(key)\" for shortcut \"\(combo)\". Use an ASCII key or named key.")
+        } else {
+            try postKey(0, character: key, flags: flags, pid: pid)
+        }
+    }
     else { throw ToolError("Unknown key \"\(key)\". Use a character or one of: \(namedKeys.keys.sorted().joined(separator: ", ")).") }
 }
 private func typeText(_ text: String, pid: pid_t, checkFocus: () throws -> Void) throws {
     for ch in text {
         try checkFocus()
         let nl = ch == "\n"
-        try postKey(nl ? 36 : (characterKeys[Character(ch.lowercased())] ?? 0), character: nl ? nil : String(ch), flags: ch.isUppercase ? .maskShift : [], pid: pid)
+        let lookup = nl ? (code: CGKeyCode(36), extraFlags: CGEventFlags()) : (macCuKeyLookup(ch) ?? (0, ch.isUppercase ? .maskShift : []))
+        try postKey(lookup.code, character: nl ? nil : String(ch), flags: nl ? [] : lookup.extraFlags, pid: pid)
     }
 }
 func frontmostPID() -> pid_t? {
@@ -451,7 +497,7 @@ func showCursor(at pt: CGPoint, pid: pid_t) { tellOverlay("mac-cu-cursor", pid: 
 func showCursor(on node: AXUIElement, pid: pid_t) { if let b = frame(node) { showCursor(at: CGPoint(x: b.midX, y: b.midY), pid: pid) } }
 
 private func postMouse(_ type: CGEventType, at pt: CGPoint, button: CGMouseButton = .left, clicks: Int? = nil, pid: pid_t) throws {
-    if let ev = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: pt, mouseButton: button) {
+    if let ev = CGEvent(mouseEventSource: macCuEventSourceForPosting(), mouseType: type, mouseCursorPosition: pt, mouseButton: button) {
         if let clicks { ev.setIntegerValueField(.mouseEventClickState, value: Int64(clicks)) }
         try deliver(ev, to: pid)
     }
@@ -469,6 +515,24 @@ func postClick(at pt: CGPoint, count: Int, right: Bool, pid: pid_t) throws {
 
 // MARK: - Actions & act
 
+private func selectedRange(_ node: AXUIElement) -> CFRange? {
+    var range = CFRange()
+    guard let raw = attribute(node, kAXSelectedTextRangeAttribute), CFGetTypeID(raw) == AXValueGetTypeID(),
+          AXValueGetValue(raw as! AXValue, .cfRange, &range) else { return nil }
+    return range
+}
+
+private func selectAll(_ node: AXUIElement) -> Bool {
+    guard !secureField(node), isSettable(node, kAXValueAttribute),
+          let whole = attribute(node, kAXValueAttribute) as? String,
+          isSettable(node, kAXSelectedTextRangeAttribute) else { return false }
+    var range = CFRange(location: 0, length: whole.utf16.count)
+    guard let value = AXValueCreate(.cfRange, &range),
+          axSet(node, kAXSelectedTextRangeAttribute, value) == .success,
+          let actual = selectedRange(node) else { return false }
+    return actual.location == 0 && actual.length == range.length
+}
+
 func run(_ action: [String: Any], session: Session, readAX: (AXUIElement, String) -> CFTypeRef? = rawAXAttribute) throws -> String {
     let type = try axNeed(action.str("type"), "Each action needs a \"type\".")
     let pid = session.pid, count = action["count"] as? Int ?? 1, right = action.str("button") == "right"
@@ -477,6 +541,10 @@ func run(_ action: [String: Any], session: Session, readAX: (AXUIElement, String
         let i = try axNeed(action["element"] as? Int, "\(type) needs \"element\".")
         let node = try axNeed(session.elementByID[i], "No element \(i) in the latest tree of \(session.name). Call get_app_state.")
         try checkNotCredential(node, readAX: readAX)
+        if let expected = session.elementSnapshots[i],
+           let reason = checkElementFreshness(expected: expected, current: snapshotElement(node, readAX: readAX)) {
+            throw ToolError("Element \(i) changed since get_app_state (\(reason)). Call get_app_state again.", stale: true)
+        }
         if cursor { showCursor(on: node, pid: pid) }; return (i, node)
     }
     func screenPoint(_ xk: String, _ yk: String) throws -> CGPoint {
@@ -505,26 +573,52 @@ func run(_ action: [String: Any], session: Session, readAX: (AXUIElement, String
         try postClick(at: pt, count: count, right: right, pid: pid); return "click \(i): mouse events at \(ptStr(pt))"
     case "set_value":
         let (i, node) = try target(cursor: false)
-        try axCheck(!secureField(node), "mac-cu cannot set values in secure text fields.")
+        try axCheck(!secureField(node, readAX: readAX), "mac-cu cannot set values in secure text fields.")
+        let text = try req("text")
         showCursor(on: node, pid: pid); focus(node)
-        try check(axSet(node, kAXValueAttribute, try req("text") as CFString), "set_value \(i)"); return "set_value \(i)"
+        let oldValue = realDesktopInput == nil ? attribute(node, kAXValueAttribute) as? String : nil
+        try check(axSet(node, kAXValueAttribute, text as CFString), "set_value \(i)")
+        if realDesktopInput == nil {
+            var readback: String?
+            for _ in 0..<4 {
+                usleep(50_000)
+                readback = attribute(node, kAXValueAttribute) as? String
+                if readback == text { return "set_value \(i) (verified)" }
+            }
+            if let readback, readback == oldValue, text != oldValue {
+                throw ToolError("set_value \(i) did not change the field value in the background.")
+            }
+        }
+        return "set_value \(i)"
     case "type_text":
         let text = try req("text"); try checkFocusedTextInput(session, readAX: readAX, full: true)
         try typeText(text, pid: pid) { try checkFocusedTextInput(session, readAX: readAX) }
         return "type_text"
     case "press_key":
         let key = try req("key")
-        try checkFocusedTextInput(session, readAX: readAX, full: true)
+        let focused = try checkFocusedTextInput(session, readAX: readAX, full: true)
+        if realDesktopInput == nil, normalizedKeyCombo(key) == "cmd+a", let focused, selectAll(focused) {
+            return "press_key \(key) (AX select-all verified)"
+        }
         try pressKey(key, pid: pid)
         return "press_key \(key)"
     case "select_text":
         let (i, node) = try target(cursor: false), wanted = try req("text")
-        try axCheck(!secureField(node), "mac-cu cannot read or select text in secure text fields.")
+        try axCheck(!secureField(node, readAX: readAX), "mac-cu cannot read or select text in secure text fields.")
         guard let whole = attribute(node, kAXValueAttribute) as? String, let found = whole.range(of: wanted) else {
             throw ToolError("Element \(i) does not contain \"\(wanted)\".")
         }
-        var range = CFRange(location: whole.utf16.distance(from: whole.startIndex, to: found.lowerBound), length: wanted.utf16.count)
+        var range = CFRange(location: whole.utf16.distance(from: whole.startIndex, to: found.lowerBound), length: whole[found].utf16.count)
         focus(node); try check(axSet(node, kAXSelectedTextRangeAttribute, AXValueCreate(.cfRange, &range)!), "select_text \(i)")
+        if realDesktopInput == nil, !secureField(node) {
+            if let actual = selectedRange(node) {
+                if actual.location == range.location && actual.length == range.length { return "select_text \(i) (verified)" }
+                try axCheck(wanted.isEmpty || actual.length != 0, "select_text \(i) did not select the requested text.")
+            } else if let selected = attribute(node, kAXSelectedTextAttribute) as? String {
+                if selected == wanted { return "select_text \(i) (verified)" }
+                try axCheck(wanted.isEmpty || !selected.isEmpty, "select_text \(i) did not select the requested text.")
+            }
+        }
         return "select_text \(i)"
     case "scroll":
         let (i, node) = try target()
@@ -569,7 +663,7 @@ func scroll(_ node: AXUIElement, direction: String, pages: Double, pid: pid_t) t
     }
     let bounds = try axNeed(frame(node), "No scroll area and no position to scroll at.")
     let dist = Int32(((vert ? bounds.height : bounds.width) * 0.9 * pages).rounded()), amt = fwd ? -dist : dist
-    let ev = try axNeed(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2,
+    let ev = try axNeed(CGEvent(scrollWheelEvent2Source: macCuEventSourceForPosting(), units: .pixel, wheelCount: 2,
                                 wheel1: vert ? amt : 0, wheel2: vert ? 0 : amt, wheel3: 0), "Could not make a scroll event.")
     ev.location = CGPoint(x: bounds.midX, y: bounds.midY); try deliver(ev, to: pid); return "scroll wheel event"
 }
@@ -591,6 +685,49 @@ private func activateApp(_ app: NSRunningApplication, root: AXUIElement, pid: pi
 func bringToFront(_ s: Session, window: AXUIElement?) {
     if let window { axPerform(window, kAXRaiseAction) }; activateApp(s.app, root: s.root, pid: s.pid); usleep(300_000)
 }
+/// Inspect only dialog labels and static text. Never use editable field contents as context.
+private func advisoryDialogText(_ button: AXUIElement, readAX: (AXUIElement, String) -> CFTypeRef?) -> String? {
+    var parent = element(readAX(button, kAXParentAttribute))
+    for _ in 0..<maxDepth {
+        guard let node = parent else { break }
+        let role = readAX(node, kAXRoleAttribute) as? String, subrole = readAX(node, kAXSubroleAttribute) as? String
+        if secureField(role: role, subrole: subrole) { break }
+        if isDialogContainer(role: role, subrole: subrole) {
+            var labels = [readAX(node, kAXTitleAttribute), readAX(node, kAXDescriptionAttribute)].compactMap(axText)
+            var queue = [node], index = 0
+            while index < queue.count {
+                let child = queue[index]; index += 1
+                let kind = readAX(child, kAXRoleAttribute) as? String
+                if secureField(role: kind, subrole: readAX(child, kAXSubroleAttribute) as? String) { continue }
+                if kind == kAXStaticTextRole {
+                    labels += [kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute].compactMap { axText(readAX(child, $0)) }
+                } else if queue.count < 64, let children = readAX(child, kAXChildrenAttribute) as? [AXUIElement] {
+                    queue += children.prefix(64 - queue.count)
+                }
+            }
+            return labels.joined(separator: " ")
+        }
+        if role == kAXWindowRole { break }
+        parent = element(readAX(node, kAXParentAttribute))
+    }
+    return nil
+}
+
+func assessActionRisk(_ action: [String: Any], session: Session,
+                      readAX: (AXUIElement, String) -> CFTypeRef? = rawAXAttribute) -> String? {
+    if action.str("type") == "press_key" {
+        return detectAdvisoryRisk(role: nil, title: nil, description: nil, identifier: nil,
+                                  inDialog: false, dialogText: nil, keyCombo: action.str("key"))
+    }
+    guard let i = action["element"] as? Int, let node = session.elementByID[i] else { return nil }
+    // run() revalidates these labels before dispatch. A stale refusal emits no advisory.
+    let target = session.elementSnapshots[i] ?? snapshotElement(node, readAX: readAX)
+    let generic = isGenericConfirmation(role: target.role, title: target.title, description: target.description, identifier: target.identifier)
+    let context = generic ? advisoryDialogText(node, readAX: readAX) : nil
+    return detectAdvisoryRisk(role: target.role, title: target.title, description: target.description,
+                              identifier: target.identifier, inDialog: context != nil, dialogText: context, keyCombo: nil)
+}
+
 func act(_ actions: [[String: Any]], session: Session, foreground asked: Bool, screenshot: Bool, guides: Bool = false,
          goal: String? = nil, chain: String? = nil,
          inputMode: String = modes()["input"] ?? "auto", admission: DesktopAttempt? = nil, fullTree: Bool = false) throws -> [String: Any] {
@@ -607,16 +744,22 @@ func act(_ actions: [[String: Any]], session: Session, foreground asked: Bool, s
     var log: [String] = [], failed: String?, completed = 0, returned = false, failedStale = false, failedChanged = false
     realDesktopInput = held; defer { realDesktopInput = nil; if !returned, let held { closeDesktopFocus(held) } }
     if held != nil { log.append("\(session.name) is in front for these actions.") }
+    var advisoryRisks: [String] = []
     let shown = actions.filter { $0.str("type") != "wait" }; var number = 0
     for action in actions {
         let type = action.str("type")
         if steps && type != "wait" { number += 1; showStep("\(number)/\(shown.count) " + stepText(action, session: session), goal: goal, pid: pid) }
+        let risk = assessActionRisk(action, session: session)
         let mark = desktopEffects
         do {
             try held?.validate(); log.append(try run(action, session: session)); completed += 1
             if let held, held.id != nil, type != "wait" { held.renew() }
             usleep(["set_value", "type_text", "select_text"].contains(type ?? "") ? 250_000 : 60_000)
-        } catch let e as ToolError { failed = e.message; failedStale = e.stale; failedChanged = desktopEffects != mark; break }
+        } catch let e as ToolError {
+            failed = e.message; failedStale = e.stale; failedChanged = desktopEffects != mark
+        }
+        if let risk, failed == nil || failedChanged, !advisoryRisks.contains(risk) { advisoryRisks.append(risk) }
+        if failed != nil { break }
     }
     if steps { showStep(failed == nil ? "끝 · 동작 \(shown.count)개" : "멈춤 · 동작이 실패함", goal: goal, pid: pid) }
     usleep(250_000); realDesktopInput = nil
@@ -643,6 +786,7 @@ func act(_ actions: [[String: Any]], session: Session, foreground asked: Bool, s
         content = [["type": "text", "text": "Inspect state before repeating any actions."]]
     }
     var details: [String: Any] = ["completed": completed]
+    if !advisoryRisks.isEmpty { details["advisoryRisk"] = advisoryRisks }
     if let captureID { details["capture_id"] = captureID }
     if failed != nil {
         details["skipped"] = max(0, actions.count - completed - 1); if completed < actions.count { details["failedStep"] = completed + 1 }
@@ -655,7 +799,7 @@ func act(_ actions: [[String: Any]], session: Session, foreground asked: Bool, s
     content[0]["text"] = (log + (failed.map { ["Stopped: \($0)"] } ?? [])).joined(separator: "\n") + "\n\n" + (content[0].str("text") ?? "")
     var result: [String: Any] = ["content": content, "structuredContent": details]
     if failed != nil { result["isError"] = true }; returned = true
-    // mac-cu does not read back the intended effect of a completed act, so success stays unverifiable.
+    // Individual AX readbacks cannot verify the intended effect of an entire act.
     guard failed != nil else { return withEffect(result, .unverifiable) }
     if completed > 0 || failedChanged { return withEffect(result, .partial) }
     let app = session.app.bundleIdentifier ?? session.name, safe = failedStale && !foreground && admission == nil

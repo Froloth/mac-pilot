@@ -5,18 +5,27 @@ import CryptoKit
 private func focusedWindow(_ root: AXUIElement) -> AXUIElement? { element(attribute(root, kAXFocusedWindowAttribute)) }
 private func descendsFrom(_ node: AXUIElement?, _ anc: AXUIElement) -> Bool { ancestor(node, limit: 32) { $0 == anc } != nil }
 func belongsToWindow(_ c: AXUIElement, _ w: AXUIElement) -> Bool { ancestor(c, limit: maxDepth) { $0 == w || element(attribute($0, kAXWindowAttribute)) == w } != nil }
+/// Runs `body` on the main thread, inline when already there (shutdown and menu quit run on main).
+private func onMain<T>(_ body: () -> T) -> T { Thread.isMainThread ? body() : DispatchQueue.main.sync(execute: body) }
 func hitElement(_ root: AXUIElement, at pt: CGPoint) -> AXUIElement? {
     var hit: AXUIElement?; return AXUIElementCopyElementAtPosition(root, Float(pt.x), Float(pt.y), &hit) == .success ? hit : nil
 }
 
 // MARK: - Foreground focus ownership
 
+/// Pointer motion rule for the user-takeover tap of new foreground chains.
+var desktopPointerTolerance: PointerTolerance = .standard
+
 final class DesktopFocus {
     let owner: AgentSession, session: Session, id: String?, previous: NSRunningApplication?, previousWindow: AXUIElement?
     let originalPointer = CGEvent(source: nil)?.location, target: AXUIElement?, statusItem: AXUIElement?
     private(set) var popover: AXUIElement?, deadline: DispatchTime?
-    private let lock = NSLock()
-    private var interruption: String?, workspaceObserver: NSObjectProtocol?, axObserver: AXObserver?, observedWindow: AXUIElement?, releases: [String: CGEvent] = [:]
+    private let lock = NSLock(), releaseLock = NSLock()
+    private var interruption: String?, workspaceObserver: NSObjectProtocol?, axObserver: AXObserver?, observedWindow: AXUIElement?
+    /// Buttons and keys this chain pressed and has not released, guarded by `lock`. `inputsReleased` refuses later posts.
+    private var held = HeldInputTracker(), inputsReleased = false, inputTap: InputEventTap?
+    /// Whether the listen-only tap is watching for the user taking over (false without Input Monitoring).
+    private(set) var inputTapActive = false
 
     init(owner: AgentSession, session: Session, begin: Bool, action: [String: Any]?) throws {
         self.owner = owner; self.session = session; id = begin ? UUID().uuidString : nil
@@ -46,8 +55,16 @@ final class DesktopFocus {
     }
     func watch() throws {
         var installed = false
-        DispatchQueue.main.sync {
+        onMain {
             observedWindow = focusedWindow(session.root)
+            // The user's own key, click, scroll, drag, pointer move or Esc twice ends the chain without restoring focus.
+            let tap = InputEventTap(tolerance: desktopPointerTolerance) { [weak self] decision in
+                switch decision {
+                case .killswitch(let reason), .userTakeover(let reason): self?.invalidate(reason)
+                case .ignore: break
+                }
+            }
+            if tap.start() { inputTap = tap; inputTapActive = true } else { fputs("mac-cu: \(tap.failure ?? "The input tap is unavailable.")\n", stderr) }
             workspaceObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] note in
                 if let self, let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication, app.processIdentifier != self.session.pid {
                     self.invalidate("Another app became active.")
@@ -79,19 +96,37 @@ final class DesktopFocus {
             let ok = statusItem.flatMap { statusPopover(in: [$0]) }.flatMap { p in element(attribute(session.root, kAXFocusedUIElementAttribute)).map { descendsFrom($0, p) } } == true
             try axCheck(ok, "Cannot verify the focused keyboard destination.")
         }
-        let token = key ? "key-\(event.getIntegerValueField(.keyboardEventKeycode))" : "mouse-\(event.getIntegerValueField(.mouseEventButtonNumber))"
-        let pairs: [CGEventType: CGEventType] = [.leftMouseDown: .leftMouseUp, .rightMouseDown: .rightMouseUp, .keyDown: .keyUp]
-        if let rel = pairs[event.type], let up = event.copy() { (up.type, up.flags) = (rel, []); releases[token] = up }
-        else if [.leftMouseUp, .rightMouseUp, .keyUp].contains(event.type) { releases[token] = nil }
-        event.post(tap: .cghidEventTap)
+        tagMacCuEvent(event)
+        try lock.withLock {
+            if let reason = interruption { throw ToolError("Foreground input stopped: " + reason) }
+            try axCheck(!inputsReleased, "Foreground input already ended.")
+            held.record(event, delivery: .hid); event.post(tap: .cghidEventTap)
+        }
+    }
+    /// Releases held mouse buttons first, then keys in reverse press order, through the route that pressed them.
+    private func releaseHeldInputs() {
+        releaseLock.withLock {
+            let plan = lock.withLock { inputsReleased = true; return held.drain() }
+            guard !plan.isEmpty else { return }
+            for (event, delivery) in HeldInputTracker.releaseEvents(for: plan, pointer: CGEvent(source: nil)?.location) {
+                switch delivery { case .hid: event.post(tap: .cghidEventTap); case .pid(let pid): event.postToPid(pid) }
+                usleep(2_000)
+            }
+        }
+    }
+    /// Daemon exit: release what is still pressed without waiting for handleQueue. The tap stops when on main.
+    fileprivate func releaseForShutdown() {
+        if Thread.isMainThread { inputTap?.stop(); inputTap = nil }
+        releaseHeldInputs()
     }
     func finish(restore: Bool) -> Bool {
-        DispatchQueue.main.sync {
+        onMain {
             if let o = workspaceObserver { NSWorkspace.shared.notificationCenter.removeObserver(o) }
             if let o = axObserver { CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(o), .commonModes) }
-            (workspaceObserver, axObserver) = (nil, nil)
+            inputTap?.stop()
+            (workspaceObserver, axObserver, inputTap) = (nil, nil, nil)
         }
-        releases.values.forEach { $0.postToPid(session.pid) }; releases.removeAll()
+        releaseHeldInputs()
         guard restore, !hasInterrupted, frontmostPID() == session.pid, expectedWindow(focusedWindow(session.root)) else { return false }
         if let originalPointer { CGWarpMouseCursorPosition(originalPointer) }
         guard let previous, previous.processIdentifier != session.pid else { return true }
@@ -121,9 +156,16 @@ final class DesktopFocus {
 
 private(set) var desktopHold: DesktopFocus?
 var realDesktopInput: DesktopFocus?
+/// The held focus as seen from shutdown paths that cannot wait for handleQueue (signals, menu quit, the quit command).
+private let shutdownFocusLock = NSLock()
+private var shutdownFocus: DesktopFocus?
+
+/// Releases inputs the active foreground chain still holds before the daemon exits. Safe from any thread.
+func releaseActiveDesktopFocusOnShutdown() { shutdownFocusLock.withLock { shutdownFocus }?.releaseForShutdown() }
 
 @discardableResult func closeDesktopFocus(_ held: DesktopFocus, restore: Bool = true) -> Bool {
     guard desktopHold === held else { return false }; desktopHold = nil
+    defer { shutdownFocusLock.withLock { if shutdownFocus === held { shutdownFocus = nil } } }
     if let id = held.id { held.owner.lastEndedDesktopChain = (id, held.session.app) }
     coordination.release(resource: .desktopFocus, sessionID: held.owner.activityID.uuidString)
     return held.finish(restore: restore)
@@ -161,7 +203,7 @@ func acquireDesktopFocus(session: Session, owner: AgentSession, chain: String?, 
     if let held = desktopHold { return held }
     let held = try DesktopFocus(owner: owner, session: session, begin: chain == "begin", action: action)
     try axCheck(admission == nil || admission?.window == held.target, "The background attempt window changed. Inspect the current target before sending input.")
-    desktopHold = held
+    desktopHold = held; shutdownFocusLock.withLock { shutdownFocus = held }
     _ = coordination.acquire(resource: .desktopFocus, holder: owner.coordinationHolder(tool: "act", purpose: session.name), waitSeconds: 0)
     do {
         if frontmostPID() != session.pid { bringToFront(session, window: held.target) }

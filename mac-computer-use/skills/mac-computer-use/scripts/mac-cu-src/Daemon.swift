@@ -196,7 +196,11 @@ func withCoordinationNotices(_ result: [String: Any], sessionID: String) -> [Str
     return out
 }
 
+/// SIGINT/SIGTERM/SIGHUP arrive as dispatch sources on the main queue, never in a C handler, and are retained here.
+private var daemonSignalSources: [DispatchSourceSignal] = []
+
 func quitDaemon() -> Never {
+    releaseActiveDesktopFocusOnShutdown()
     TutorRuntime.shared.stopAll()
     coordination.releaseAll(sessionID: "")
     if Bundle.main.bundleIdentifier == daemonBundleID { unlink(daemonSocket.path) }
@@ -206,6 +210,12 @@ func quitDaemon() -> Never {
 func runDaemon() -> Never {
     guard Bundle.main.bundleIdentifier == daemonBundleID else { fputs("--daemon runs only from \(daemonBundle.path) (setup.py builds it).\n", stderr); exit(1) }
     signal(SIGPIPE, SIG_IGN)
+    for sig in [SIGINT, SIGTERM, SIGHUP] {
+        signal(sig, SIG_IGN)
+        let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+        source.setEventHandler { quitDaemon() }
+        source.resume(); daemonSignalSources.append(source)
+    }
     if let other = connectSocket(daemonSocket) { close(other); exit(0) }
     try? FileManager.default.createDirectory(at: supportFolder, withIntermediateDirectories: true)
     unlink(daemonSocket.path)
@@ -215,6 +225,7 @@ func runDaemon() -> Never {
     let host = executablePath(of: getpid())
     Thread.detachNewThread { while true { if let c = acceptClient(server) { Thread.detachNewThread { serve(c, host: host) } } } }
     NSApplication.shared.setActivationPolicy(.accessory)
+    _ = resolveLayoutKey(for: "a") // warm keyboard layout cache on the main thread before worker threads call it
     if let path = Bundle.main.path(forResource: "AppIcon", ofType: "icns") { NSApp.applicationIconImage = NSImage(contentsOfFile: path) }
     menuBar = MenuBar(); NSApp.delegate = menuBar
     coordination.onChange = { DispatchQueue.main.async { menuBar?.refreshStatus() } }

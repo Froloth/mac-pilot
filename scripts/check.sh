@@ -34,6 +34,11 @@ swiftc -parse-as-library "$src/GestureHubRoute.swift" "$src/AppMatching.swift" "
 MAC_CU_NO_GESTUREHUB_LAUNCH=1 isolated "$out/gesturehub-route"
 swiftc -parse-as-library "$src/Support.swift" "$src/CoordinationQueue.swift" "$tests/coordination-selfcheck.swift" -o "$out/coordination"
 isolated "$out/coordination"
+swiftc -parse-as-library "$src/InputSafety.swift" "$src/KeyboardLayout.swift" "$tests/input-safety-selfcheck.swift" -o "$out/input-safety"
+isolated "$out/input-safety"
+swiftc -parse-as-library "$src/ElementGuard.swift" "$tests/element-guard-selfcheck.swift" -o "$out/element-guard"
+isolated "$out/element-guard"
+python3 -B "$tests/desktop-e2e/run.py" --build-only --output-parent "$out"
 # mac-tutor: pure model/layout/security rules headlessly (plus a source scan of the Tutor files), then the pane and
 # spotlight panels offscreen under the bounded watchdog. Neither links the runtime, so no AX read or target app is involved.
 swiftc -parse-as-library "$src/TutorModel.swift" "$src/TutorLayout.swift" "$src/SecurityBroker.swift" "$tests/tutor-model-selfcheck.swift" -o "$out/tutor-model"
@@ -45,6 +50,7 @@ python3 -B "$tests/setup-signing-selfcheck.py"
 python3 -B "$tests/setup-icon-selfcheck.py"
 if [[ "${1:-}" == "--live" || "${MAC_PILOT_LIVE_DESKTOP_CHECKS:-0}" == "1" ]]; then
     python3 -B "$tests/status-item-popover/run.py" --output-parent "$out"
+    python3 -B "$tests/desktop-e2e/run.py" --output-parent "$out"
 fi
 git diff --check
 echo "check.sh: all desktop checks passed"

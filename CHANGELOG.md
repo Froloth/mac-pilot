@@ -1,5 +1,16 @@
 # Changelog
 
+## 3.1.0 — 2026-12-16
+
+mac-computer-use 3.1.0.
+
+- 포그라운드 체인 실행 중 사용자의 마우스·키보드 개입을 감지(`InputSafety.swift`, listen-only `CGEventTap` + `InputArbiter`, `Esc` 2회 긴급 중지, 보조 포인터 드리프트 허용치)해 체인을 즉시 중지하고, 눌린 마우스 버튼·키를 누른 경로(`.cghidEventTap`) 그대로 역순 해제한다. 데몬 `SIGINT`/`SIGTERM`/`SIGHUP` 종료 시에도 `DispatchSourceSignal`로 눌린 입력을 해제한다.
+- Carbon `TIS`/`UCKeyTranslate` 기반 키보드 레이아웃 인식 단축키 매핑(`KeyboardLayout.swift`)을 추가해 비-US 키보드 배열(한글 세벌식·AZERTY 등)에서도 단축키 키코드를 현재 레이아웃에 맞춰 해석하며, 미매핑 문자의 모디파이어 단축키는 키코드 `0` 폴백 대신 오류로 거부한다.
+- 실행 직전 요소 신선도 재검증(`ElementGuard.swift`: role·title·description·identifier·frame ±1pt·enabled→disabled 감시, `value` 변경 및 disabled→enabled 허용)을 추가해 목록 재정렬·라벨 변경 시 오래된 요소 번호 클릭을 `stale`로 거부한다.
+- 백그라운드 `set_value`·`select_text`·`cmd+a` 전체 선택에 비보안 필드 전용 AX readback 검증을 추가했다(보안 필드·자격 증명 시트 차단은 유지).
+- `act` 응답 `structuredContent`에 전송·삭제·결제·자격 증명 대상 및 단축키에 대한 비차단 참고 라벨(`advisoryRisk`)을 추가하고, 백그라운드 마우스 이벤트에 문서화된 `CGEventField` 91·92를 병행 설정했다.
+- `scripts/check.sh`에 `input-safety-selfcheck`, `element-guard-selfcheck`, 그리고 감시기 기반 실앱 E2E 픽스처(`tests/desktop-e2e/`) 빌드 및 `--live` 실행을 추가했다.
+
 ## 3.0.0 — 2026-12-14
 
 mac-computer-use 3.0.0. 호환성이 깨지는 변경이다.
