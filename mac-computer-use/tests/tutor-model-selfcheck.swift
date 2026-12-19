@@ -5,9 +5,6 @@ import Foundation
 // and secure-role rules. Compiled without AppKit sources, so no window, AX call or input path can run. The optional
 // argument is the mac-cu-src folder; the Tutor sources there are scanned for input-synthesis and value-read APIs.
 
-/// SecurityBroker.swift throws main.swift's ToolError; this check links SecurityBroker without main.swift.
-struct ToolError: Error { let message: String; var stale = false; init(_ m: String, stale: Bool = false) { message = m; self.stale = stale } }
-
 @main struct TutorModelSelfcheck {
     static var failures = 0, checks = 0
     static func check(_ ok: Bool, _ label: String, file: StaticString = #fileID, line: UInt = #line) {

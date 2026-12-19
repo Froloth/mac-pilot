@@ -83,10 +83,10 @@ final class DesktopFocus {
     }
     func validate(point: CGPoint? = nil) throws {
         guard !hasInterrupted, !session.app.isTerminated, frontmostPID() == session.pid, expectedWindow(focusedWindow(session.root)) else {
-            let reason = interruptionReason ?? "The target app or focused window changed."; invalidate(reason); throw ToolError("Foreground input stopped: " + reason)
+            let reason = interruptionReason ?? "The target app or focused window changed."; invalidate(reason); throw ToolError("Foreground input stopped: " + reason, reason: .cancelled)
         }
         try axCheck(deadline.map { $0 > .now() } ?? true, "The foreground chain expired.")
-        try axCheck(!owner.requestCancelled && modes()["input"] != "background", "Foreground input cancelled or disabled.")
+        try axCheck(!owner.requestCancelled && modes()["input"] != "background", "Foreground input cancelled or disabled.", reason: .cancelled)
         if let point {
             let hit = hitElement(AXUIElementCreateSystemWide(), at: point)
             let win = hit.flatMap { element(attribute($0, kAXWindowAttribute)) ?? element(attribute($0, kAXTopLevelUIElementAttribute)) }
@@ -101,7 +101,7 @@ final class DesktopFocus {
         }
         tagMacCuEvent(event)
         try lock.withLock {
-            if let reason = interruption { throw ToolError("Foreground input stopped: " + reason) }
+            if let reason = interruption { throw ToolError("Foreground input stopped: " + reason, reason: .cancelled) }
             try axCheck(!inputsReleased, "Foreground input already ended.")
             held.record(event, delivery: .hid); event.post(tap: .cghidEventTap)
         }
@@ -219,7 +219,7 @@ func acquireDesktopFocus(session: Session, owner: AgentSession, chain: String?, 
     try guardDesktopAct(chain, session: session, owner: owner)
     if let held = desktopHold { return held }
     let held = try DesktopFocus(owner: owner, session: session, begin: chain == "begin", action: action)
-    try axCheck(admission == nil || admission?.window == held.target, "The background attempt window changed. Inspect the current target before sending input.")
+    try axCheck(admission == nil || admission?.window == held.target, "The background attempt window changed. Inspect the current target before sending input.", reason: .targetChanged)
     desktopHold = held; shutdownFocusLock.withLock { shutdownFocus = held }
     _ = coordination.acquire(resource: .desktopFocus, holder: owner.coordinationHolder(tool: "act", purpose: session.name), waitSeconds: 0)
     held.beginCompanion()
@@ -246,13 +246,13 @@ private func desktopCheckSnapshot(_ client: AgentSession, _ session: Session, _ 
     guard actions.contains(where: { $0["element"] != nil || usesCoordinates($0) }) else { return }
     guard let snap = desktopSnapshots[session.pid], snap.owner == client.activityID, snap.session === session,
           !session.app.isTerminated, snap.window == frontWindow(of: session), snap.revision == session.stateRevision else {
-        throw ToolError("The target snapshot changed. Call get_app_state and use its current targets.", stale: true)
+        throw ToolError("The target snapshot changed. Call get_app_state and use its current targets.", reason: .staleTarget)
     }
     for action in actions where action["element"] != nil {
         try axCheck((action["element"] as? Int).map { session.elementByID[$0] != nil } == true, "An element number is outside the current snapshot. Call get_app_state before sending input.")
     }
     let badGeo = actions.contains(where: usesCoordinates) && (snap.bounds == nil || snap.scale != session.screenshotScale || snap.bounds != snap.window.flatMap(frame))
-    if badGeo { throw ToolError("The target window geometry changed. Read its screenshot again before using coordinates.", stale: true) }
+    if badGeo { throw ToolError("The target window geometry changed. Read its screenshot again before using coordinates.", reason: .staleTarget) }
 }
 
 private func desktopRecordSnapshot(_ client: AgentSession, _ session: Session, observed: Bool) {
@@ -298,18 +298,23 @@ private func desktopPrepareAttempt(_ client: AgentSession, _ session: Session, _
     return DesktopAttempt(owner: client.activityID, session: session, window: window, controls: controls, operation: SHA256.hash(data: data))
 }
 
+func checkForegroundEvidence(readBack: Bool, expected: String?, observed: String?) throws {
+    try axCheck(readBack, "No unfiltered observation of the same window after the background action.", reason: .foregroundReadback)
+    let exp = expected?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let obs = observed?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    try axCheck(!exp.isEmpty && !obs.isEmpty && exp != obs, "Expected and observed results are missing or identical.", reason: .foregroundExplanation)
+}
+
 private func desktopConsumeAttempt(_ client: AgentSession, _ session: Session, _ actions: [[String: Any]],
                                    receipt: String?, expected: String?, observed: String?) throws -> DesktopAttempt {
     guard let attempt = desktopAttempts[session.pid], attempt.owner == client.activityID, attempt.session === session,
           attempt.token == receipt, ProcessInfo.processInfo.systemUptime - attempt.issued < 30 else {
-        throw ToolError("Auto mode needs a current background receipt for this operation. Try one action in the background and inspect its result.")
+        throw ToolError("Auto mode needs a current background receipt for this operation.", reason: .receiptInvalid)
     }
-    let exp = expected?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "", obs = observed?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    try axCheck(attempt.observed && !exp.isEmpty && !obs.isEmpty && exp != obs,
-                "Read the same window with get_app_state. Describe the expected result and the different observed result before requesting foreground.")
+    try checkForegroundEvidence(readBack: attempt.observed, expected: expected, observed: observed)
     let retry = desktopPrepareAttempt(client, session, actions)
     try axCheck(retry?.window == attempt.window && retry?.controls == attempt.controls && retry?.operation == attempt.operation,
-                "The target or action differs from the background attempt. Read the window and reconcile its current state.")
+                "The target or action differs from the background attempt. Read the window and reconcile its current state.", reason: .targetChanged)
     desktopAttempts[session.pid] = nil; return attempt
 }
 
@@ -319,11 +324,11 @@ func desktopCheckCaptures(_ client: AgentSession, _ session: Session, _ actions:
     for action in actions where usesCoordinates(action) {
         guard let id = action.str("capture_id") else { continue }
         guard let rec = session.captures[client.activityID]?.first(where: { $0.id == id }) else {
-            throw ToolError("Unknown capture_id for this client and app. Read the window with a screenshot again.", stale: true)
+            throw ToolError("Unknown capture_id for this client and app. Read the window with a screenshot again.", reason: .staleTarget)
         }
         let front = frontWindow(of: session)
         guard rec.revision == session.stateRevision, rec.window == front, rec.scale == session.screenshotScale, front.flatMap(frame) == rec.bounds else {
-            throw ToolError("capture_id is stale: the window or its latest read changed since that screenshot. Take a new one.", stale: true)
+            throw ToolError("capture_id is stale: the window or its latest read changed since that screenshot. Take a new one.", reason: .staleTarget)
         }
         let pairs = action.str("type") == "drag" ? [("x", "y"), ("to_x", "to_y")] : [("x", "y")]
         try axCheck(pairs.allSatisfy { k in

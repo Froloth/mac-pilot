@@ -2,12 +2,6 @@
 import AppKit
 
 let bundleVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0"
-struct ToolError: Error {
-    let message: String
-    /// The target or capture the caller observed is out of date; nothing was dispatched.
-    var stale = false
-    init(_ message: String, stale: Bool = false) { self.message = message; self.stale = stale }
-}
 let bundledAllowList = (Bundle.main.resourceURL ?? URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent())
     .appendingPathComponent("always-allow.txt")
 let savedAllowList = FileManager.default.homeDirectoryForCurrentUser
@@ -126,7 +120,7 @@ let tools: [[String: Any]] = [
         "app": s("Name/bundle ID."), "chain": s("Focus ID; reads do not renew."),
         "screenshot": b(), "guides": guidesP, "query": s(),
     ], req: ["app"]),
-    toolDef("act", "Mac AX/mouse/keyboard: ordered actions stop on failure. Auto foreground retry requires one safe, confirmed ineffective background action, get_app_state readback and matching single-use receipt; background-only refuses.", [
+    toolDef("act", "Mac AX/mouse/keyboard: ordered actions stop on failure. Auto foreground retry requires one safe, confirmed ineffective background action, get_app_state without query, distinct expected and observed results and matching single-use receipt; background-only refuses.", [
         "app": s(), "actions": ["type": "array", "items": actionSchema], "tree": treeP,
         "foreground": b(), "receipt": s(),
         "expected": s(), "observed": s("Reconcile uncertain effects first."),
@@ -155,7 +149,7 @@ let tools: [[String: Any]] = [
     ], req: ["action"]),
 ]
 
-let serverInstructions = "Read with get_app_state before act and use only its latest numbers, coordinates and capture_id; honor refusals, check structuredContent.effect, never automate credentials. Simulator and iPhone/iPad/Watch targets start GestureHub and refuse with its next_call. If coordination.waiting reports another session waiting, finish or release chains (act end:true) promptly."
+let serverInstructions = "Read with get_app_state before act and use only its latest numbers, coordinates and capture_id; honor refusals, check structuredContent.effect, follow structuredContent.recovery and never replay uncertain effects. Never automate credentials. For authentication, even without an error, ask the user to complete the step directly, offer Tutor if they can see the Mac or pause. Never ask for secrets in chat. After confirmation check a non-sensitive result before continuing. Simulator and iPhone/iPad/Watch targets start GestureHub and refuse with its next_call. If coordination.waiting reports another session waiting, finish or release chains (act end:true) promptly."
 
 // MARK: - Permissions and JSON-RPC dispatch
 
@@ -176,6 +170,33 @@ let accessibilityHelp = "The accessibility API is not allowed. System Settings o
 let screenRecordingHelp = "No screenshot: Screen Recording is not allowed. System Settings opened at Privacy & Security > Screen & System Audio Recording, with a panel below it that shows mac-cu. Tell the user to drag that icon into the list (or turn mac-cu on if it is in the list already). macOS can ask to quit and reopen mac-cu: then the user quits it in the menu bar (the next call starts it again) and asks again."
 func noScreenshot(_ other: String) -> String { requestScreenRecording() ? other : screenRecordingHelp }
 
+/// Preserve progress, screenshots and diagnostics. Recovery never grants permission to execute input.
+func withRecovery(_ result: [String: Any], reason: RecoveryReason) -> [String: Any] {
+    var out = result, info = result.dict("structuredContent") ?? [:]
+    let partial = info.str("effect") == ActionEffect.partial.rawValue
+    let cause = partial ? reason.forPartialExecution() : reason
+    let step = cause.instruction
+    var recovery: [String: Any] = ["reason": cause.rawValue, "action": step.action, "resume_when": step.resume]
+    if cause.protected { recovery["guidance"] = ["manual", "tutor", "defer"] }
+    if cause == .accessibility { recovery["guidance"] = ["manual", "defer"] }
+    info["recovery"] = recovery
+    info["hint"] = step.hint
+    out["structuredContent"] = info
+    var content = result.dicts("content") ?? []
+    if let first = content.first, first.str("type") == "text" {
+        content[0]["text"] = step.hint + "\n" + (first.str("text") ?? "")
+    } else {
+        content.insert(["type": "text", "text": step.hint], at: 0)
+    }
+    out["content"] = content
+    return out
+}
+
+func refusalResult(_ error: ToolError, next: SafeNextCall? = nil) -> [String: Any] {
+    let result = withEffect(textResult(error.message, isError: true), .refused, next: error.stale ? next : nil)
+    return withRecovery(result, reason: error.reason)
+}
+
 func callTool(_ name: String, _ args: [String: Any]) -> [String: Any] {
     let finish: ([String: Any]) -> [String: Any] = { result in
         guard let sid = currentSession?.activityID.uuidString else { return result }
@@ -186,7 +207,7 @@ func callTool(_ name: String, _ args: [String: Any]) -> [String: Any] {
             try checkProtectedTarget(name: target, bundleID: nil)
             if let handOff = gestureHubHandOff(target: target) { return finish(handOff) }
         }
-        guard requestAccessibility() else { return finish(textResult(accessibilityHelp, isError: true)) }
+        guard requestAccessibility() else { return finish(withRecovery(textResult(accessibilityHelp, isError: true), reason: .accessibility)) }
         switch name {
         case "get_app_state", "act":
             return finish(try desktopTool(name, args, screenshot: args.bool("screenshot") ?? false, guides: args.bool("guides") ?? false))
@@ -201,17 +222,15 @@ func callTool(_ name: String, _ args: [String: Any]) -> [String: Any] {
         default: throw ToolError("Unknown tool \(name).")
         }
     } catch let e as ToolError {
-        if ["get_app_state", "act"].contains(name), companionIsProtectedRefusal(e.message) { CompanionBridge.shared.pulseProtected() }
+        if ["get_app_state", "act"].contains(name), e.reason.protected { CompanionBridge.shared.pulseProtected() }
         // A read-only follow-up only for a stale target of an ordinary background act; never for protected
         // targets, user denials, chains or receipt-gated foreground retries.
         let app = args.str("app") ?? "", actions = args.dicts("actions") ?? []
         let safe = e.stale && name == "act" && !app.isEmpty && args.bool("foreground") != true && args["receipt"] == nil && args["chain"] == nil
         let coords = actions.contains { ["click_at", "drag"].contains($0.str("type") ?? "") }
-        return finish(withEffect(textResult(e.message, isError: true), .refused, hint: e.stale ? staleHint : nil,
-                                 next: safe ? .getAppState(app: app, screenshot: coords) : nil))
-    } catch { return finish(withEffect(textResult("\(error)", isError: true), .refused)) }
+        return finish(refusalResult(e, next: safe ? .getAppState(app: app, screenshot: coords) : nil))
+    } catch { return finish(refusalResult(ToolError("\(error)"))) }
 }
-let staleHint = "Read the window again with get_app_state and use its current numbers, capture_id and coordinates."
 
 func handle(_ req: [String: Any]) -> [String: Any]? {
     guard let method = req.str("method"), let id = req["id"] else { return nil }

@@ -27,7 +27,9 @@ TUTOR_ACTIONS = ['start', 'update', 'status', 'wait', 'next', 'prev', 'goto', 'f
 TUTOR_EXPECT_KINDS = ['checked', 'value_equals', 'element_appears', 'element_disappears', 'window_title_contains', 'any_change']
 PROBE = r'''
 for request: [String: Any] in [["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": "2025-06-18"]],
-                               ["jsonrpc": "2.0", "id": 2, "method": "tools/list"]] {
+                               ["jsonrpc": "2.0", "id": 2, "method": "tools/list"],
+                               ["jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                                "params": ["name": "get_app_state", "arguments": ["app": "System Settings"]]]] {
     let reply = handle(request) ?? [:]
     let data = try! JSONSerialization.data(withJSONObject: reply, options: [.sortedKeys])
     print("MCP " + String(decoding: data, as: UTF8.self))
@@ -67,6 +69,13 @@ def main():
     if status:
         sys.exit(f'The MCP probe exited {status}:\n{text}')
     replies = {r['id']: r for r in (json.loads(line[4:]) for line in text.splitlines() if line.startswith('MCP '))}
+    blocked = replies[3]["result"]
+    details = blocked["structuredContent"]
+    assert blocked["isError"] and details["effect"] == "refused" and "next_call" not in details
+    assert details["recovery"] == {"reason": "protected_surface", "action": "ask_user",
+                                   "resume_when": "user_confirmed_then_verify", "guidance": ["manual", "tutor", "defer"]}
+    assert details["hint"] in blocked["content"][0]["text"] and "Tutor" in details["hint"]
+    print("PASS MCP protected-surface refusal with text and structured user guidance")
     info = replies[1]['result']['serverInfo']
     if info.get('name') != 'mac-cu' or 'tools' not in replies[1]['result'].get('capabilities', {}):
         sys.exit(f'Unexpected initialize reply: {replies[1]}')

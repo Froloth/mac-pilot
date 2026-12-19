@@ -38,7 +38,7 @@ func isProtectedTarget(name: String, bundleID: String?) -> Bool {
 
 func checkProtectedTarget(name: String, bundleID: String?) throws {
     if isProtectedTarget(name: name, bundleID: bundleID) {
-        throw ToolError("OS security, system settings, and approval surfaces are strictly local-only and cannot be automated by mac-cu.")
+        throw ToolError("OS security, system settings, and approval surfaces are strictly local-only and cannot be automated by mac-cu.", reason: .protectedSurface)
     }
 }
 
@@ -150,7 +150,7 @@ private final class ApprovalRace: @unchecked Sendable {
 }
 
 private func checkApprovalCancellation(_ isCancelled: () -> Bool) throws {
-    if isCancelled() { throw ToolError("The mac-cu app approval request was cancelled or the session disconnected.") }
+    if isCancelled() { throw ToolError("The mac-cu app approval request was cancelled or the session disconnected.", reason: .cancelled) }
 }
 
 func raceAppApproval(
@@ -240,17 +240,17 @@ func approveApp(
     case .accept: session?.approvedApps.formUnion(keys)
     case .always: session?.approvedApps.formUnion(keys); save()
     case .decline:
-        throw ToolError("The user did not allow mac-cu to use “\(appName)”. Do not try another way to use it.")
+        throw ToolError("The user did not allow mac-cu to use “\(appName)”. Do not try another way to use it.", reason: .approvalDenied)
     case .remoteDenied:
-        throw ToolError("The user declined remote approval to use “\(appName)”. Do not try another way to use it.")
+        throw ToolError("The user declined remote approval to use “\(appName)”. Do not try another way to use it.", reason: .approvalDenied)
     case .remoteProtectedTarget:
-        throw ToolError("The approval broker refused “\(appName)” as a protected system or approval app. This target is strictly local-only.")
+        throw ToolError("The approval broker refused “\(appName)” as a protected system or approval app. This target is strictly local-only.", reason: .protectedSurface)
     case .remoteApproved(let lease):
         try consume(lease, using: client)
         session?.remoteLeases[key] = lease
     case nil:
         let detail = localOnlyReason.map { " \($0)" } ?? ""
-        throw ToolError("Approval to use “\(appName)” did not complete within 3 minutes.\(detail) Ask the user to review the approval dialog.")
+        throw ToolError("Approval to use “\(appName)” did not complete within 3 minutes.\(detail)", reason: .approvalTimeout)
     }
 }
 

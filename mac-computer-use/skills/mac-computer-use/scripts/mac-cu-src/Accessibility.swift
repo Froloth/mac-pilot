@@ -20,13 +20,7 @@ func axCredentialProbe(_ readAX: @escaping (AXUIElement, String) -> CFTypeRef? =
                     children: { readAX($0, kAXChildrenAttribute) as? [AXUIElement] ?? [] }, parent: { element(readAX($0, kAXParentAttribute)) })
 }
 private func checkNotCredential(_ node: AXUIElement?, readAX: (AXUIElement, String) -> CFTypeRef?) throws {
-    try withoutActuallyEscaping(readAX) { try axCheck(credentialSheet(containing: node, axCredentialProbe($0)) == nil, credentialSheetRefusal) }
-}
-/// Refusals that mark a protected surface for the companion (protected target, secure field, credential sheet). Only the
-/// fact of the refusal is published, as a `protected` pulse without geometry.
-func companionIsProtectedRefusal(_ message: String) -> Bool {
-    message == credentialSheetRefusal || message.contains("secure text field")
-        || message.hasPrefix("OS security, system settings, and approval surfaces")
+    try withoutActuallyEscaping(readAX) { try axCheck(credentialSheet(containing: node, axCredentialProbe($0)) == nil, credentialSheetRefusal, reason: .authentication) }
 }
 /// Secure focus refuses on every call. With `full`, the focused element must also sit outside a credential sheet (or a modal
 /// one on the focused window) and, for background input, inside the window the caller observed.
@@ -35,7 +29,7 @@ func companionIsProtectedRefusal(_ message: String) -> Bool {
     var found: AXUIElement?
     for root in [session.root, appElement] {
         if let focused = element(readAX(root, kAXFocusedUIElementAttribute)) {
-            if secureField(focused, readAX: readAX) { throw ToolError("mac-cu cannot send keyboard input to a focused secure text field.") }
+            if secureField(focused, readAX: readAX) { throw ToolError("mac-cu cannot send keyboard input to a focused secure text field.", reason: .authentication) }
             found = found ?? focused
         }
     }
@@ -44,12 +38,12 @@ func companionIsProtectedRefusal(_ message: String) -> Bool {
     try withoutActuallyEscaping(readAX) { ra in
         let probe = axCredentialProbe(ra)
         if let w = element(ra(session.root, kAXFocusedWindowAttribute)) {
-            try axCheck(!([w] + probe.children(w)).contains { isCredentialSheet($0, probe) }, credentialSheetRefusal)
+            try axCheck(!([w] + probe.children(w)).contains { isCredentialSheet($0, probe) }, credentialSheetRefusal, reason: .authentication)
         }
     }
     guard realDesktopInput == nil, let observed = session.stateWindow else { return found }
     let inWindow = found.map { belongsToWindow($0, observed) } ?? (frontWindow(of: session) == observed)
-    if !inWindow { throw ToolError("Keyboard focus left the window read by get_app_state. Read it again before typing.", stale: true) }
+    if !inWindow { throw ToolError("Keyboard focus left the window read by get_app_state. Read it again before typing.", reason: .staleTarget) }
     return found
 }
 func attribute(_ el: AXUIElement, _ name: String) -> CFTypeRef? {
@@ -72,7 +66,9 @@ func element(_ raw: CFTypeRef?) -> AXUIElement? { raw.flatMap { CFGetTypeID($0) 
 private(set) var desktopEffects = 0
 @discardableResult func axSet(_ n: AXUIElement, _ name: String, _ v: CFTypeRef) -> AXError { desktopEffects += 1; return AXUIElementSetAttributeValue(n, name as CFString, v) }
 @discardableResult func axPerform(_ n: AXUIElement, _ a: String) -> AXError { desktopEffects += 1; return AXUIElementPerformAction(n, a as CFString) }
-func axCheck(_ ok: Bool, _ msg: @autoclosure () -> String) throws { if !ok { throw ToolError(msg()) } }
+func axCheck(_ ok: Bool, _ msg: @autoclosure () -> String, reason: RecoveryReason = .unknown) throws {
+    if !ok { throw ToolError(msg(), reason: reason) }
+}
 func check(_ err: AXError, _ what: String) throws { try axCheck(err == .success, "\(what) failed (AXError \(err.rawValue)).") }
 func axNeed<T>(_ v: T?, _ msg: @autoclosure () -> String) throws -> T { guard let v else { throw ToolError(msg()) }; return v }
 
@@ -549,7 +545,7 @@ func run(_ action: [String: Any], session: Session, readAX: (AXUIElement, String
         try checkNotCredential(node, readAX: readAX)
         if let expected = session.elementSnapshots[i],
            let reason = checkElementFreshness(expected: expected, current: snapshotElement(node, readAX: readAX)) {
-            throw ToolError("Element \(i) changed since get_app_state (\(reason)). Call get_app_state again.", stale: true)
+            throw ToolError("Element \(i) changed since get_app_state (\(reason)). Call get_app_state again.", reason: .staleTarget)
         }
         if cursor { showCursor(on: node, pid: pid) }; return (i, node)
     }
@@ -558,13 +554,13 @@ func run(_ action: [String: Any], session: Session, readAX: (AXUIElement, String
         let front = try axNeed(frontWindow(of: session), "\(session.name) has no window."), b = try axNeed(frame(front), "\(session.name) has no window.")
         // Background coordinates belong to the window the caller read; foreground input is checked by its focus owner.
         if realDesktopInput == nil, session.stateWindow != front || session.stateBounds != b {
-            throw ToolError("The window read by get_app_state is gone, changed or moved. Read it again before using coordinates.", stale: true)
+            throw ToolError("The window read by get_app_state is gone, changed or moved. Read it again before using coordinates.", reason: .staleTarget)
         }
         let pt = CGPoint(x: b.minX + x / session.screenshotScale, y: b.minY + y / session.screenshotScale)
         try axCheck(b.contains(pt), "(\(Int(x)), \(Int(y))) is outside the window.")
         let probe = axCredentialProbe(), hosts = ([front] + children(front)).filter { isCredentialSheet($0, probe) }
         try axCheck(credentialSheet(containing: hitElement(session.root, at: pt), probe) == nil && !hosts.contains { frame($0)?.contains(pt) == true },
-                    credentialSheetRefusal)
+                    credentialSheetRefusal, reason: .authentication)
         return pt
     }
     switch type {
@@ -579,7 +575,7 @@ func run(_ action: [String: Any], session: Session, readAX: (AXUIElement, String
         try postClick(at: pt, count: count, right: right, pid: pid); return "click \(i): mouse events at \(ptStr(pt))"
     case "set_value":
         let (i, node) = try target(cursor: false)
-        try axCheck(!secureField(node, readAX: readAX), "mac-cu cannot set values in secure text fields.")
+        try axCheck(!secureField(node, readAX: readAX), "mac-cu cannot set values in secure text fields.", reason: .authentication)
         let text = try req("text")
         showCursor(on: node, pid: pid); focus(node)
         let oldValue = realDesktopInput == nil ? attribute(node, kAXValueAttribute) as? String : nil
@@ -610,7 +606,7 @@ func run(_ action: [String: Any], session: Session, readAX: (AXUIElement, String
         return "press_key \(key)"
     case "select_text":
         let (i, node) = try target(cursor: false), wanted = try req("text")
-        try axCheck(!secureField(node, readAX: readAX), "mac-cu cannot read or select text in secure text fields.")
+        try axCheck(!secureField(node, readAX: readAX), "mac-cu cannot read or select text in secure text fields.", reason: .authentication)
         guard let whole = attribute(node, kAXValueAttribute) as? String, let found = whole.range(of: wanted) else {
             throw ToolError("Element \(i) does not contain \"\(wanted)\".")
         }
@@ -751,7 +747,7 @@ func act(_ actions: [[String: Any]], session: Session, foreground asked: Bool, s
     var companionOutcome = CompanionOutcome.failed
     defer { CompanionBridge.shared.end(companion, outcome: companionOutcome) }
     let held = try foreground ? acquireDesktopFocus(session: session, owner: client, chain: chain, action: actions.first, admission: admission) : nil
-    var log: [String] = [], failed: String?, completed = 0, returned = false, failedStale = false, failedChanged = false
+    var log: [String] = [], failed: String?, completed = 0, returned = false, failureReason: RecoveryReason = .unknown, failedChanged = false
     realDesktopInput = held; defer { realDesktopInput = nil; if !returned, let held { closeDesktopFocus(held) } }
     if held != nil { log.append("\(session.name) is in front for these actions.") }
     var advisoryRisks: [String] = []
@@ -766,7 +762,7 @@ func act(_ actions: [[String: Any]], session: Session, foreground asked: Bool, s
             if let held, held.id != nil, type != "wait" { held.renew() }
             usleep(["set_value", "type_text", "select_text"].contains(type ?? "") ? 250_000 : 60_000)
         } catch let e as ToolError {
-            failed = e.message; failedStale = e.stale; failedChanged = desktopEffects != mark
+            failed = e.message; failureReason = e.reason; failedChanged = desktopEffects != mark
         }
         if let risk, failed == nil || failedChanged, !advisoryRisks.contains(risk) {
             advisoryRisks.append(risk); CompanionBridge.shared.update(companion, risk: .caution)
@@ -776,7 +772,13 @@ func act(_ actions: [[String: Any]], session: Session, foreground asked: Bool, s
     if steps { showStep(failed == nil ? "끝 · 동작 \(shown.count)개" : "멈춤 · 동작이 실패함", goal: goal, pid: pid) }
     usleep(250_000); realDesktopInput = nil
     if let held {
-        do { try held.validate() } catch { failed = failed ?? (error as? ToolError)?.message ?? "The foreground target changed." }
+        do { try held.validate() } catch {
+            if failed == nil {
+                let failure = error as? ToolError
+                failed = failure?.message ?? "The foreground target changed."
+                failureReason = failure?.reason ?? .targetChanged
+            }
+        }
         if failed == nil, held.id == nil, held.statusItem != nil, let popover = statusPopover(in: statusItems(of: session)) {
             held.retainPopover(popover); log.append("The status popover stays in front for interaction.")
         } else if (failed != nil || held.id == nil) && !closeDesktopFocus(held) { log.append("Previous focus was not restored.") }
@@ -812,13 +814,15 @@ func act(_ actions: [[String: Any]], session: Session, foreground asked: Bool, s
     var result: [String: Any] = ["content": content, "structuredContent": details]
     if failed != nil { result["isError"] = true }; returned = true
     companionOutcome = failed == nil ? .completed : .failed
-    if let failed, companionIsProtectedRefusal(failed) { CompanionBridge.shared.pulseProtected() }
+    if failureReason.protected { CompanionBridge.shared.pulseProtected() }
     // Individual AX readbacks cannot verify the intended effect of an entire act.
     guard failed != nil else { return withEffect(result, .unverifiable) }
-    if completed > 0 || failedChanged { return withEffect(result, .partial) }
-    let app = session.app.bundleIdentifier ?? session.name, safe = failedStale && !foreground && admission == nil
-    return withEffect(result, .refused, hint: failedStale ? staleHint : nil,
-                      next: safe ? .getAppState(app: app, screenshot: actions.contains { ["click_at", "drag"].contains($0.str("type") ?? "") }) : nil)
+    let effect: ActionEffect = completed > 0 || failedChanged ? .partial : .refused
+    let safe = failureReason == .staleTarget && !foreground && admission == nil
+    let app = session.app.bundleIdentifier ?? session.name
+    let coords = actions.contains { ["click_at", "drag"].contains($0.str("type") ?? "") }
+    return withRecovery(withEffect(result, effect, next: safe ? .getAppState(app: app, screenshot: coords) : nil),
+                        reason: failureReason)
 }
 
 // MARK: - Bounded subprocess

@@ -83,9 +83,13 @@ private func exerciseDesktop() throws {
     guard string(button, kAXTitleAttribute) == "Target B" else { throw ToolError("Fixture did not relabel.") }
     _ = try actOn([["type": "click", "element": oldID]], refusal: "changed since get_app_state (title changed)")
     print("PASS stale element refusal")
-    _ = try actOn([["type": "set_value", "element": try control("secure-field").0, "text": "test"]],
+    let blocked = try actOn([["type": "set_value", "element": try control("secure-field").0, "text": "test"]],
                   refusal: "cannot set values in secure text fields")
-    print("PASS secure field refusal")
+    guard let info = blocked.dict("structuredContent"), info["next_call"] == nil,
+          info.dict("recovery")?.str("reason") == "authentication_required",
+          info.dict("recovery")?.str("action") == "ask_user",
+          text(blocked).hasPrefix("Ask the user") else { throw ToolError("Missing secure input guidance.") }
+    print("PASS secure field refusal and user handoff")
 
     // Tutor brings the target forward. No further desktop input is allowed after this point.
     try background()

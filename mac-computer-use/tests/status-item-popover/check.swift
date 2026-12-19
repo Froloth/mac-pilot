@@ -1,6 +1,6 @@
 import AppKit
 
-func checkStatusPopover() -> Never {
+func checkStatusPopover(chainOnly: Bool = false) -> Never {
     DispatchQueue.global().async {
         var status: Int32 = 0
         defer { exit(status) }
@@ -32,8 +32,10 @@ func checkStatusPopover() -> Never {
                 }
                 return try tool("act", ["foreground": foreground, "actions": [["type": "click", "element": index]]]).first?["text"] as? String ?? ""
             }
-            let closed = try tool("get_app_state").first?["text"] as? String ?? ""
-            guard closed.contains("has no window"), closed.contains("fixture.status") else { throw ToolError(closed) }
+            if !chainOnly {
+                let closed = try tool("get_app_state").first?["text"] as? String ?? ""
+                guard closed.contains("has no window"), closed.contains("fixture.status") else { throw ToolError(closed) }
+            }
             let original = frontmostPID().flatMap(NSRunningApplication.init(processIdentifier:))
             let hostWindow = DispatchQueue.main.sync { () -> NSWindow in
                 NSApplication.shared.setActivationPolicy(.regular)
@@ -63,6 +65,10 @@ func checkStatusPopover() -> Never {
                   let originWindow = element(attribute(originAX, kAXFocusedWindowAttribute)),
                   string(originWindow, kAXTitleAttribute) == "Desktop check origin" else {
                 throw ToolError("The owned original window did not receive focus. Front \(String(describing: frontmostPID())), expected \(prior), window \(String(describing: element(attribute(originAX, kAXFocusedWindowAttribute)))).")
+            }
+            if chainOnly {
+                try checkDesktopChain(session, fixtureName, directory, prior)
+                return
             }
             try desktopCheckMode("foreground")
             let open = try click("fixture.status", foreground: true)

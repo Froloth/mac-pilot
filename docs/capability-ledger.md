@@ -1,6 +1,6 @@
 # Capability ledger
 
-Index of the desktop capability that `mac-computer-use` 3.2.0 delivers and how this repository checks it. Every row cites a check, contract or reference in this repository. `scripts/check.sh` runs every headless/unit check below (and `tutor-ui-selfcheck`); `scripts/check.sh --live` adds the live `status-item-popover` and `desktop-e2e` checks. Update this ledger when a check or contract changes.
+Index of the desktop capability that `mac-computer-use` 3.3.0 delivers and how this repository checks it. Every row cites a check, contract or reference in this repository. `scripts/check.sh` runs every headless/unit check below (and `tutor-ui-selfcheck`); `scripts/check.sh --live` adds the live `status-item-popover` and `desktop-e2e` checks. Update this ledger when a check or contract changes.
 
 Status: `Delivered` = a repository check or release contract covers it; `Refused` = the product deliberately declines it; `Moved` = no longer in this repository; `not measured` = no check covers it.
 Evidence: `desktop run` = bounded check against a real AppKit fixture on the user's desktop; `headless` = compiled self-check with fakes or mocks, no GUI and no daemon socket; `offscreen` = AppKit panels built and rendered to bitmaps under the bounded watchdog, never ordered on screen and never pointed at a live app; `unit` = Python unit test; `contract` = design or reference document only.
@@ -8,6 +8,7 @@ Evidence: `desktop run` = bounded check against a real AppKit fixture on the use
 | Surface / Capability | macOS / Xcode | Status | Evidence | Source |
 | --- | --- | --- | --- | --- |
 | MCP server surface: `initialize` and `tools/list` expose exactly `get_app_state`, `act`, `browser`, `tutor` (with the `tutor` action and expectation enums; no `verify` argument and no OpenAI, `decide` or `verify` text) | macOS 27.2 / Xcode 27.2 | Delivered | headless | [check-mcp-tools.py](../mac-computer-use/tests/check-mcp-tools.py) |
+| Recovery guidance and partial effects | same | Delivered | headless | [contract](design/mcp-recovery.md), [MCP probe](../mac-computer-use/tests/check-mcp-tools.py), [security checks](../mac-computer-use/tests/security-broker-selfcheck.swift) |
 | Desktop AX: windowless status item, popover tree, screenshot, button action and dismissal through `get_app_state` and `act` | same | Delivered | desktop run | [status-item-popover](../mac-computer-use/tests/status-item-popover/check.swift) |
 | Desktop AX: tree format, delta output, actions, coordinates and `capture_id` | same | Delivered | contract + desktop run | [apps reference](../mac-computer-use/skills/mac-computer-use/references/apps.md), [desktop-e2e](../mac-computer-use/tests/desktop-e2e/check.swift) |
 | Desktop AX hardening: pre-act element freshness guard (`stale`), background `set_value`/`select_text`/`cmd+a` AX readback, bilingual non-blocking `advisoryRisk`, documented mouse window fields 91/92 | same | Delivered | headless + desktop run | [element-guard-selfcheck](../mac-computer-use/tests/element-guard-selfcheck.swift), [desktop-e2e](../mac-computer-use/tests/desktop-e2e/check.swift) |

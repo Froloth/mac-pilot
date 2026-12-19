@@ -45,9 +45,9 @@ isolated "$out/companion" "$src"
 python3 -B "$tests/desktop-e2e/run.py" --build-only --output-parent "$out"
 # mac-tutor: pure model/layout/security rules headlessly (plus a source scan of the Tutor files), then the pane and
 # spotlight panels offscreen under the bounded watchdog. Neither links the runtime, so no AX read or target app is involved.
-swiftc -parse-as-library "$src/TutorModel.swift" "$src/TutorLayout.swift" "$src/SecurityBroker.swift" "$tests/tutor-model-selfcheck.swift" -o "$out/tutor-model"
+swiftc -parse-as-library "$src/Recovery.swift" "$src/TutorModel.swift" "$src/TutorLayout.swift" "$src/SecurityBroker.swift" "$tests/tutor-model-selfcheck.swift" -o "$out/tutor-model"
 isolated "$out/tutor-model" "$src"
-swiftc -parse-as-library "$src/TutorModel.swift" "$src/TutorLayout.swift" "$src/TutorOverlay.swift" "$src/Support.swift" "$src/SecurityBroker.swift" \
+swiftc -parse-as-library "$src/Recovery.swift" "$src/TutorModel.swift" "$src/TutorLayout.swift" "$src/TutorOverlay.swift" "$src/Support.swift" "$src/SecurityBroker.swift" \
     "$tests/native-selfcheck-entry.swift" "$tests/tutor-ui-selfcheck.swift" -o "$out/tutor-ui"
 isolated python3 "$tests/native_check_support.py" --selfcheck "$out/tutor-ui" --timeout 30
 python3 -B "$tests/setup-signing-selfcheck.py"

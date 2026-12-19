@@ -27,6 +27,7 @@ def run_fixture(executable, env):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--output-parent', type=Path, default=None)
+    parser.add_argument('--chain-only', action='store_true', help='Run the guarded form and foreground checks independently of menu bar availability.')
     args = parser.parse_args()
     out = Path(tempfile.mkdtemp(prefix='macpilot-status-check-', dir=args.output_parent)).resolve()
     print(out, flush=True)
@@ -49,7 +50,8 @@ def main():
     }, indent=2))
 
     entry = out / 'main.swift'
-    entry.write_text(isolated_main((source / 'main.swift').read_text(), 'checkStatusPopover()'))
+    start = 'checkStatusPopover(chainOnly: true)' if args.chain_only else 'checkStatusPopover()'
+    entry.write_text(isolated_main((source / 'main.swift').read_text(), start))
     probe_bundle = out / 'Probe.app/Contents'
     probe = probe_bundle / 'MacOS/DesktopProbe'
     probe.parent.mkdir(parents=True)

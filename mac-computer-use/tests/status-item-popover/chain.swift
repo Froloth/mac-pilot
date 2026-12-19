@@ -58,8 +58,17 @@ func checkDesktopChain(_ target: Session, _ app: String, _ directory: URL, _ pre
     var retry: [String: Any] = ["foreground": true, "receipt": receipt, "expected": "counter increments",
                                  "observed": "counter remains zero", "chain": "begin",
                                  "actions": try click("fixture.foreground")]
-    _ = try request("act", retry, reject: true)
+    func expectReason(_ fields: [String: Any], _ code: String) throws {
+        let result = try request("act", fields, reject: true)
+        let info = result.dict("structuredContent")
+        try require(info?.dict("recovery")?.str("reason") == code && info?["next_call"] == nil, "Expected " + code)
+        try focus(previous)
+    }
+    try expectReason(retry, "foreground_readback_required")
+    _ = try request("get_app_state", ["query": "fixture.foreground"])
+    try expectReason(retry, "foreground_readback_required")
     try require(try read().contains("fixture.foreground 0"), "Background-only attempt changed the foreground-only control.")
+    try expectReason(retry.filter { $0.key != "observed" }, "foreground_explanation_required")
     retry["actions"] = try click("fixture.always")
     _ = try request("act", retry, reject: true)
     try focus(previous)
@@ -115,6 +124,8 @@ func checkDesktopChain(_ target: Session, _ app: String, _ directory: URL, _ pre
     let valid = try click("fixture.always")
     let failure = try request("act", ["chain": partial, "actions": valid + [["type": "invalid-fixture-action"]] + valid], reject: true)
     let progress = failure["structuredContent"] as? [String: Any]
+    try require(progress?.dict("recovery")?.str("action") == "reconcile" && progress?["next_call"] == nil,
+                "Partial input must ask for reconciliation without replay.")
     try require(progress?["completed"] as? Int == 1 && progress?["skipped"] as? Int == 1 && progress?["failedStep"] as? Int == 2,
                 "Partial failure must report completed, failed and skipped actions.")
     try focus(previous)

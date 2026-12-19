@@ -297,7 +297,8 @@ final class TutorRuntime {
             guard let first = engine else { throw ToolError("No tutor session. Start one with action start.") }
             let since = args.int("since_revision") ?? first.state.revision, id = first.state.id
             while let e = engine, e.state.id == id, e.isActive, e.state.revision <= since {
-                if Date() >= deadline || isCancelled() { return true }
+                if isCancelled() { throw ToolError("Tutor wait cancelled.", reason: .cancelled) }
+                if Date() >= deadline { return true }
                 cond.wait(until: min(deadline, Date().addingTimeInterval(0.25)))
             }
             return false

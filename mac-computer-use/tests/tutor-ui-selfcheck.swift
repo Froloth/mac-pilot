@@ -4,9 +4,6 @@ import AppKit
 // and driven through their buttons and key handlers, but never ordered onto the screen, never activated and never
 // pointed at a live window. Launch only through native_check_support.py --selfcheck (docs/native-check-safety.md).
 
-/// SecurityBroker.swift throws main.swift's ToolError; this check links SecurityBroker without main.swift.
-struct ToolError: Error { let message: String; var stale = false; init(_ m: String, stale: Bool = false) { message = m; self.stale = stale } }
-
 @main
 struct TutorUISelfcheck {
     static var failures = 0, checks = 0

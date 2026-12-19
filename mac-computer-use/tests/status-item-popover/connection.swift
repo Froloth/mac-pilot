@@ -48,7 +48,8 @@ func checkDesktopDisconnect(app: String, target: pid_t, previous: pid_t) throws 
         throw ToolError("Cancellation write failed.")
     }
     let interrupted = try receive(2, error: true)
-    guard interrupted["completed"] as? Int == 0, interrupted["skipped"] as? Int == 1, frontmostPID() == previous else {
+    guard interrupted.dict("recovery")?.str("action") == "stop",
+          interrupted["completed"] as? Int == 0, interrupted["skipped"] as? Int == 1, frontmostPID() == previous else {
         throw ToolError("Cancelled request must release focus and skip its next action.")
     }
     try send(3, begin)

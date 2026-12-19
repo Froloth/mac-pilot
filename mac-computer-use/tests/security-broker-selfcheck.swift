@@ -49,11 +49,12 @@ private func require(_ condition: Bool, _ label: String) {
     if !condition { fatalError(label) }
 }
 
-private func expectError(_ fragment: String, _ run: () throws -> Void) {
+private func expectError(_ fragment: String, reason: RecoveryReason? = nil, _ run: () throws -> Void) {
     do {
         try run()
         fatalError("Expected refusal containing \(fragment)")
     } catch let error as ToolError {
+        if let reason { require(error.reason == reason, "Wrong recovery reason for " + fragment) }
         require(error.message.contains(fragment), "Unexpected error: \(error.message)")
     } catch {
         fatalError("Unexpected error type: \(error)")
@@ -62,6 +63,7 @@ private func expectError(_ fragment: String, _ run: () throws -> Void) {
 
 @main struct SecurityBrokerChecks {
     static func main() throws {
+        try checkRecovery()
         checkProtectedTargets()
         checkFocusedSecureFields()
         checkCredentialSheets()
@@ -82,6 +84,43 @@ private func expectError(_ fragment: String, _ run: () throws -> Void) {
             print("PASS ad-hoc executable disables remote approval")
         }
         print("PASS security broker self-check")
+    }
+
+    static func checkRecovery() throws {
+        let read = SafeNextCall.getAppState(app: "Fixture", screenshot: false)
+        for (seen, expected, actual, code) in [(false, "open", "closed", "foreground_readback_required"),
+                                             (true, "open", "  ", "foreground_explanation_required"),
+                                             (true, " open", "open ", "foreground_explanation_required")] {
+            do {
+                try checkForegroundEvidence(readBack: seen, expected: expected, observed: actual)
+                fatalError("Admitted missing evidence")
+            } catch let e as ToolError {
+                let info = refusalResult(e, next: read).dict("structuredContent")!
+                require(info.dict("recovery")?.str("reason") == code && info["next_call"] == nil, code)
+            }
+        }
+        try checkForegroundEvidence(readBack: true, expected: "open", observed: "closed")
+        let stale = refusalResult(ToolError("old", reason: .staleTarget), next: read)
+        require(stale.dict("structuredContent")?.dict("next_call")?.str("tool") == "get_app_state", "missing safe read")
+        var batch = textResult("diagnostic", isError: true)
+        batch["structuredContent"] = ["effect": "partial", "completed": 1, "failedStep": 2, "skipped": 1,
+                                      "capture_id": "private-fixture", "coordination": ["waiting": []]]
+        for (reason, action) in [(RecoveryReason.authentication, "ask_user"), (.approvalDenied, "stop"),
+                                 (.cancelled, "stop"), (.approvalTimeout, "stop"), (.staleTarget, "reconcile")] {
+            let reply = withRecovery(batch, reason: reason)
+            let info = reply.dict("structuredContent")!, recovery = info.dict("recovery")!
+            require(info.str("effect") == "partial" && info.int("completed") == 1 && info.int("failedStep") == 2
+                    && info.int("skipped") == 1 && info.dict("coordination") != nil && info.str("capture_id") == "private-fixture",
+                    "lost batch metadata")
+            require(reply.bool("isError") == true && info["next_call"] == nil && recovery.str("action") == action, action)
+            require((recovery["guidance"] != nil) == (reason == .authentication), "unexpected handoff")
+            let hint = info.str("hint")!
+            require(!hint.isEmpty && hint.count <= 200 && reply.dicts("content")![0].str("text")!.contains(hint), "text fallback")
+            require(!String(describing: recovery).contains("private-fixture") && !hint.contains("private-fixture"), "leaked context")
+        }
+        let access = withRecovery(textResult("permission", isError: true), reason: .accessibility)
+        require(access.dict("structuredContent")?.dict("recovery")?["guidance"] as? [String] == ["manual", "defer"], "no Tutor without access")
+        print("PASS foreground evidence, safe reads, partial recovery, stop decisions and permission guidance")
     }
 
     static func checkProtectedTargets() {
@@ -107,7 +146,7 @@ private func expectError(_ fragment: String, _ run: () throws -> Void) {
             let key = (id ?? name).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             session.approvedApps = [key]
             session.remoteLeases[key] = RemoteAppLease(leaseID: UUID(), parametersDigest: "protected")
-            expectError("strictly local-only") {
+            expectError("strictly local-only", reason: .protectedSurface) {
                 try approveApp(name, bundleID: id, session: session, sessionLabel: "self-check",
                                broker: { fatalError("accessed remote broker for protected target") },
                                allowed: { fatalError("read allowlist for protected target") },
@@ -130,7 +169,7 @@ private func expectError(_ fragment: String, _ run: () throws -> Void) {
             for (role, subrole) in secureRoles {
                 for secureRoot in [1, 2] {
                     var focusReads = 0
-                    expectError("focused secure text field") {
+                    expectError("focused secure text field", reason: .authentication) {
                         _ = try run(action, session: session) { node, attribute in
                             switch attribute {
                             case kAXFocusedUIElementAttribute:
@@ -427,7 +466,7 @@ private func expectError(_ fragment: String, _ run: () throws -> Void) {
             for _ in 0..<2 { require(opened.wait(timeout: .now() + 1) == .success, "both channels launched") }
             flag.cancel()
         }
-        expectError("cancelled or the session disconnected") {
+        expectError("cancelled or the session disconnected", reason: .cancelled) {
             _ = try raceAppApproval(local: blocked, remote: blocked, isCancelled: { flag.isCancelled })
         }
         for _ in 0..<2 { require(stopped.wait(timeout: .now() + 1) == .success, "session cancellation stopped both channels") }
@@ -435,7 +474,12 @@ private func expectError(_ fragment: String, _ run: () throws -> Void) {
     }
 
     static func checkLocalOnlyTimeout() {
-        expectError("ad-hoc signed") {
+        expectError("did not allow", reason: .approvalDenied) {
+            try approveApp("Editor", bundleID: nil, session: TestSession(), sessionLabel: "self-check",
+                           broker: { (nil, nil) }, allowed: { [] }, save: { fatalError("denial persisted") },
+                           focusBusy: { false }, askLocal: { _ in .decline })
+        }
+        expectError("ad-hoc signed", reason: .approvalTimeout) {
             try approveApp("Editor", bundleID: nil, session: TestSession(), sessionLabel: "self-check",
                            broker: { (nil, "Remote approval is disabled because mac-cu is ad-hoc signed.") },
                            allowed: { [] }, save: { fatalError("local timeout persisted an approval") },

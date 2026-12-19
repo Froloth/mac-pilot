@@ -81,9 +81,9 @@ private func acquireCoordinationResources(for toolName: String, args: [String: A
     func waitError(_ res: CoordinationResource, _ outcome: CoordinationAcquireOutcome) -> ToolError {
         switch outcome {
         case .timedOut(let holder, let pos):
-            return ToolError("\(res.label) is held by \(holder.label) (PID \(holder.pid), queue #\(pos)). Retry after they finish or increase wait.")
+            return ToolError("\(res.label) is held by \(holder.label) (PID \(holder.pid), queue #\(pos)). Retry after they finish or increase wait.", reason: .resourceBusy)
         case .cancelled:
-            return ToolError("Cancelled while waiting for \(res.label).")
+            return ToolError("Cancelled while waiting for \(res.label).", reason: .cancelled)
         case .acquired:
             return ToolError("Unexpected coordination state.")
         }
@@ -315,8 +315,8 @@ func serve(_ fd: Int32, host: String?) {
                     defer { conn.forget(id) }
                     var result: [String: Any]
                     do { result = try TutorRuntime.shared.tool(args, session: conn, isCancelled: { conn.isCancelled(id) }) }
-                    catch let e as ToolError { result = textResult(e.message, isError: true) }
-                    catch { result = textResult("\(error)", isError: true) }
+                    catch let e as ToolError { result = withRecovery(textResult(e.message, isError: true), reason: e.reason) }
+                    catch { result = withRecovery(textResult("\(error)", isError: true), reason: .unknown) }
                     result = withCoordinationNotices(result, sessionID: conn.activityID.uuidString)
                     conn.write(["jsonrpc": "2.0", "id": id, "result": result])
                 }
@@ -339,11 +339,11 @@ func serve(_ fd: Int32, host: String?) {
                         )
                     } catch let e as ToolError {
                         conn.forget(reqID)
-                        conn.write(["jsonrpc": "2.0", "id": reqID, "result": withEffect(textResult(e.message, isError: true), .refused)])
+                        conn.write(["jsonrpc": "2.0", "id": reqID, "result": refusalResult(e)])
                         return
                     } catch {
                         conn.forget(reqID)
-                        conn.write(["jsonrpc": "2.0", "id": reqID, "result": withEffect(textResult("\(error)", isError: true), .refused)])
+                        conn.write(["jsonrpc": "2.0", "id": reqID, "result": refusalResult(ToolError("\(error)"))])
                         return
                     }
                 }

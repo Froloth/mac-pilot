@@ -2,6 +2,8 @@
 
 `browser {"action":…,"engine":…}`. Approval first: [setup.md](setup.md#approval).
 
+If a page asks for authentication, follow the [user handoff](recovery.md#hand-the-step-to-the-user) even if the read succeeded. Use existing signed-in sessions only within the requested scope. Never automate credentials.
+
 | Engine | Browser | Gives |
 | --- | --- | --- |
 | `apple_events` (default) | User's own browser and logins: `"browser":"Google Chrome"` (default), other Chromium, or `"Safari"` | Tabs, page, click, fill, JS (no `await`), console and requests since mac-cu first ran in the page, readable cookies, window screenshot |
