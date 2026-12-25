@@ -1,3 +1,6 @@
+> [!IMPORTANT]
+> MacPilot / `mac-computer-use`(`mac-cu`)를 **[Froloth/GestureHub](https://github.com/Froloth/GestureHub)**로 통합했습니다. 이제 GestureHub에서 단일 macOS 네이티브 앱, CLI, MCP 서버를 제공합니다. 설치와 업데이트는 GestureHub에서 진행하세요. 이 저장소는 이전 기록을 확인할 수 있도록 보관합니다.
+
 # Mac Pilot
 
 Codex와 Claude Code용 Mac 데스크톱·데스크톱 브라우저 자동화 독립 프로젝트입니다. `mac-computer-use` 패키지를 이 저장소에서 개발하고 직접 배포합니다.

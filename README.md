@@ -1,3 +1,8 @@
+> [!IMPORTANT]
+> MacPilot / `mac-computer-use` (`mac-cu`) is now part of **[Froloth/GestureHub](https://github.com/Froloth/GestureHub)**, which provides a single native macOS app, CLI, and MCP server. Use GestureHub for installation and updates. This standalone repository is archived for historical reference.
+>
+> MacPilot은 GestureHub로 통합되었습니다. 설치와 업데이트는 GestureHub에서 진행하세요. 이 저장소는 기록 보존용입니다.
+
 # Mac Pilot
 
 Mac desktop and desktop browser automation for Codex and Claude Code. This independent repository owns the `mac-computer-use` package.
